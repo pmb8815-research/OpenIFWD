@@ -2288,6 +2288,23 @@ int flasher_flash_psi(flasher_session_t *s, const char *psi_path) {
             }
         }
 
+        if (p == 0) {
+            /* Verify and enforce valid XOR-32 checksum in word 127 (0x1FC) */
+            if (memcmp(&page_buf[4], "liHU", 4) == 0) {
+                uint32_t xor_sum = 0;
+                const uint32_t *dw = (const uint32_t *)page_buf;
+                for (int i = 0; i < 127; i++) {
+                    xor_sum ^= dw[i];
+                }
+                uint32_t curr_csum = dw[127];
+                if (curr_csum != xor_sum) {
+                    printf("\n[*] Auto-correcting BSR header XOR-32: 0x%08X -> 0x%08X\n", curr_csum, xor_sum);
+                    uint32_t *dw_mut = (uint32_t *)page_buf;
+                    dw_mut[127] = xor_sum;
+                }
+            }
+        }
+
         if (flasher_ofls_write_page(s, ONENAND_PART_BSR_START, p, page_buf, sizeof(page_buf)) != 0) {
             fprintf(stderr, "\n[-] PSI write failed at Block 0, Page %u (page %u / %u)\n",
                     p, p + 1, total_pages);
@@ -2307,6 +2324,45 @@ int flasher_flash_psi(flasher_session_t *s, const char *psi_path) {
     }
 
     printf("\n[+] PSI (Block 0) flashed successfully! (%u pages written)\n", total_pages);
+
+    /* 3. Readback and verify Block 0 Page 0 and Page 1 from OneNAND */
+    printf("[*] Verifying Block 0 on-chip readback...\n");
+    uint8_t read_page0[ONENAND_PAGE_SIZE];
+    uint8_t read_page1[ONENAND_PAGE_SIZE];
+    bool verify_ok = true;
+
+    if (flasher_ofls_read_page(s, ONENAND_PART_BSR_START, 0, read_page0, sizeof(read_page0)) == 0) {
+        uint32_t magic = *(uint32_t *)&read_page0[4];
+        uint32_t csum = *(uint32_t *)&read_page0[0x1FC];
+        uint32_t calc_xor = 0;
+        const uint32_t *dw = (const uint32_t *)read_page0;
+        for (int i = 0; i < 127; i++) calc_xor ^= dw[i];
+
+        printf("[+] Readback Block 0 Page 0: Magic='%c%c%c%c' (0x%08X), Checksum=0x%08X (Calculated=0x%08X)\n",
+               read_page0[4], read_page0[5], read_page0[6], read_page0[7], magic, csum, calc_xor);
+        if (memcmp(&read_page0[4], "liHU", 4) != 0 || csum != calc_xor) {
+            fprintf(stderr, "[-] VERIFICATION FAILED on Block 0 Page 0!\n");
+            verify_ok = false;
+        }
+    } else {
+        fprintf(stderr, "[-] Warning: Failed to read back Block 0 Page 0\n");
+        verify_ok = false;
+    }
+
+    if (total_pages > 1) {
+        if (flasher_ofls_read_page(s, ONENAND_PART_BSR_START, 1, read_page1, sizeof(read_page1)) == 0) {
+            uint32_t op0 = *(uint32_t *)&read_page1[0];
+            uint32_t op1 = *(uint32_t *)&read_page1[4];
+            printf("[+] Readback Block 0 Page 1: Opcode0=0x%08X, Opcode1=0x%08X\n", op0, op1);
+        } else {
+            fprintf(stderr, "[-] Warning: Failed to read back Block 0 Page 1\n");
+            verify_ok = false;
+        }
+    }
+
+    if (verify_ok) {
+        printf("[+] Block 0 verification PASSED! Hardware will boot into Page 1 at 0x00090200.\n");
+    }
 
     if (fls) fls_close(fls);
     if (raw_buf) free(raw_buf);

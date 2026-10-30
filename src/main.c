@@ -363,7 +363,11 @@ int main(int argc, char **argv) {
                 case 1014: cfg.force_auto = true; break;
                 case 1025:
                     cfg.flash_psi = true;
-                    if (optarg) cfg.flash_psi_path = optarg;
+                    if (optarg) {
+                        cfg.flash_psi_path = optarg;
+                    } else if (optind < argc && argv[optind] && argv[optind][0] != '-') {
+                        cfg.flash_psi_path = argv[optind++];
+                    }
                     break;
                 case 1026:
                     cfg.no_flash_psi = true;
