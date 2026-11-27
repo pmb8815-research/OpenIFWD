@@ -15,6 +15,8 @@
 #include <strings.h>
 #include <dirent.h>
 #include <ctype.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #define CHUNK_WRITE_SIZE 2048
 
@@ -1159,6 +1161,101 @@ int flasher_dump_memory(flasher_session_t *s, uint32_t addr, uint32_t len, const
         }
     }
 
+    return 0;
+}
+
+int flasher_scan_memory(flasher_session_t *s, const flasher_scan_entry_t *entries,
+                        size_t count, const char *out_dir) {
+    if (!s || !entries || count == 0 || !out_dir) return -1;
+
+    if (mkdir(out_dir, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[-] Failed to create output directory %s (%s)\n",
+                out_dir, strerror(errno));
+        return -1;
+    }
+
+    printf("\n================================================================================\n");
+    printf("[*] Multi-address MMIO/memory scan (one RAM Dumper session)\n");
+    printf("[*] Entries:     %zu\n", count);
+    printf("[*] Output dir:  %s\n", out_dir);
+    printf("================================================================================\n");
+
+    /* Start the agent once; all READ commands below share this session. */
+    if (flasher_start_ram_dumper(s) != 0) {
+        return -1;
+    }
+
+    uint8_t rx_buf[2048];
+
+    for (size_t e = 0; e < count; e++) {
+        uint32_t addr = entries[e].addr;
+        uint32_t len  = entries[e].len;
+        if (len == 0) continue;
+
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/scan_%03zu_0x%08X_0x%X.bin",
+                 out_dir, e, addr, len);
+
+        FILE *f = fopen(path, "wb");
+        if (!f) {
+            fprintf(stderr, "[-] Failed to open %s (%s)\n", path, strerror(errno));
+            return -1;
+        }
+
+        printf("[*] [%zu/%zu] 0x%08X..0x%08X (%u bytes) -> %s\n",
+               e + 1, count, addr, addr + len, len, path);
+
+        uint32_t offset = 0;
+        uint32_t ff_words = 0;
+
+        while (offset < len) {
+            uint32_t req = len - offset;
+            if (req > 2048) req = 2048;
+
+            uint32_t cmd_buf[4];
+            cmd_buf[0] = 0x44414552; /* "READ" */
+            cmd_buf[1] = addr + offset;
+            cmd_buf[2] = req;
+            cmd_buf[3] = cmd_buf[0] ^ cmd_buf[1] ^ cmd_buf[2];
+
+            if (transport_write(s->transport, cmd_buf, 16) != 16) {
+                fprintf(stderr, "\n[-] Failed to send READ at 0x%08X\n", addr + offset);
+                fclose(f);
+                return -1;
+            }
+
+            uint32_t got = 0;
+            while (got < req) {
+                int n = transport_read(s->transport, rx_buf + got, req - got, 5000);
+                if (n <= 0) {
+                    fprintf(stderr, "\n[-] Timeout at 0x%08X (got %u / %u bytes)\n",
+                            addr + offset, got, req);
+                    fclose(f);
+                    return -1;
+                }
+                got += (uint32_t)n;
+            }
+
+            for (uint32_t i = 0; i + 4 <= req; i += 4) {
+                uint32_t v;
+                memcpy(&v, rx_buf + i, 4);
+                if (v == 0xFFFFFFFFu) ff_words++;
+            }
+
+            if (fwrite(rx_buf, 1, req, f) != req) {
+                fprintf(stderr, "\n[-] Failed to write %s\n", path);
+                fclose(f);
+                return -1;
+            }
+
+            offset += req;
+        }
+
+        fclose(f);
+        printf("    [+] %u bytes, %u word(s) = 0xFFFFFFFF\n", len, ff_words);
+    }
+
+    printf("\n[+] Scan complete: %zu entries written to %s\n\n", count, out_dir);
     return 0;
 }
 

@@ -14,6 +14,21 @@
 #include <dirent.h>
 #include <errno.h>
 
+static int append_scan_entry(flasher_scan_entry_t **arr, size_t *count, size_t *cap,
+                             uint32_t addr, uint32_t len) {
+    if (*count == *cap) {
+        size_t ncap = (*cap == 0) ? 8 : (*cap * 2);
+        flasher_scan_entry_t *n = realloc(*arr, ncap * sizeof(*n));
+        if (!n) return -1;
+        *arr = n;
+        *cap = ncap;
+    }
+    (*arr)[*count].addr = addr;
+    (*arr)[*count].len = len;
+    (*count)++;
+    return 0;
+}
+
 static void auto_detect_firmware_files(flasher_config_t *cfg, char *auto_slb, char *auto_bsy, char *auto_cds, char *auto_dffs, size_t buf_sz) {
     if (!cfg || !cfg->psi_path) return;
 
@@ -85,6 +100,8 @@ static void print_usage(const char *prog) {
     printf("                                    Dump OneNAND blocks (default main area; --spare = 2048+64 raw)\n");
     printf("  dump-memory -p <port> -a <hex> -l <len> -o <file> [-c <chunk>] Read arbitrary memory range\n");
     printf("  dump-mem   -p <port> -a <hex> -l <len> [-o <file>] Alias for dump-memory\n");
+    printf("  scan-memory -p <port> --psi <file> -o <dir> -r <addr>:<len> [-r ...] [--list <file>]\n");
+    printf("                                    Scan multiple addresses in one RAM Dumper session\n");
     printf("  ram-boot   -p <port> --bin <file> [--addr 0x60000000] Load & execute binary directly in SDRAM\n");
     printf("  flash    -p <port> [options]      Flash Samsung Star 3 (GT-S5222) firmware\n");
     printf("  flasher-boot -p <port>            Bootstrap & start Open Flasher agent in SDRAM\n");
@@ -115,6 +132,8 @@ static void print_usage(const char *prog) {
     printf("  -P, --page <num>        Page index within block (0..63)\n");
     printf("  -a, --addr, --address <hex> Base address for memory dump (e.g. 0xFFFF0000, 0x60080000)\n");
     printf("  -l, --len, --length <len>   Length in bytes for memory dump (hex e.g. 0x10000 or decimal)\n");
+    printf("  -r, --range <addr>:<len>    Scan range for scan-memory (repeatable)\n");
+    printf("  --list <file>               scan-memory list: lines 'addr len' or 'addr:len'\n");
     printf("  -c, --chunk, --chunk-size <size> Chunk size in bytes (default: 2048, max: 2048)\n");
     printf("  --fls <file.fls>        Firmware container (.fls) to flash\n");
     printf("  --code <file.bin>       Raw binary for CODE partition (Part 3, Block 10..)\n");
@@ -160,6 +179,8 @@ static void print_usage(const char *prog) {
     printf("  %s dump-nand -p usb -b 0 -c 1024 --spare -o nand_full_raw.bin\n", prog);
     printf("  %s dump-nvram -p usb --spare -o nvram_raw.bin\n", prog);
     printf("  %s dump-memory -p usb -a 0xFFFF0000 -l 0x10000 -o bootrom_high.bin -v\n", prog);
+    printf("  %s scan-memory -p usb --psi S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls \\\n", prog);
+    printf("      -o scan_out -r 0xE4900000:0x2000 -r 0xE8000000:0x1000\n");
     printf("  %s ram-boot -p usb --bin my_os.bin --addr 0x60000000\n", prog);
     printf("====================================================================\n");
 }
@@ -605,6 +626,119 @@ int main(int argc, char **argv) {
         int res = flasher_dump_memory(session, addr, len, out_path, chunk_size);
         flasher_destroy(session);
         transport_destroy(trans);
+        return res;
+    }
+
+    if (strcmp(cmd, "scan-memory") == 0) {
+        const char *port = NULL;
+        const char *out_dir = "scan_out";
+        const char *list_path = NULL;
+        flasher_scan_entry_t *entries = NULL;
+        size_t entry_count = 0, entry_cap = 0;
+        flasher_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.baudrate = 115200;
+
+        static struct option long_options[] = {
+            {"port",       required_argument, 0, 'p'},
+            {"baud",       required_argument, 0, 'b'},
+            {"out",        required_argument, 0, 'o'},
+            {"output",     required_argument, 0, 'o'},
+            {"range",      required_argument, 0, 'r'},
+            {"list",       required_argument, 0, 1002},
+            {"psi",        required_argument, 0, 1001},
+            {"skip-psi-sha256", no_argument, 0, 1020},
+            {"skip-psi-check",  no_argument, 0, 1020},
+            {"skip-psi-hash",   no_argument, 0, 1020},
+            {"no-psi-check",    no_argument, 0, 1020},
+            {"verbose",    no_argument,       0, 'v'},
+            {"help",       no_argument,       0, 'h'},
+            {0, 0, 0, 0}
+        };
+
+        optind = 2;
+        int opt, opt_idx = 0;
+        while ((opt = getopt_long(argc, argv, "p:b:o:r:vh", long_options, &opt_idx)) != -1) {
+            switch (opt) {
+                case 'p': port = optarg; break;
+                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 'o': out_dir = optarg; break;
+                case 'r': {
+                    char *sep = strchr(optarg, ':');
+                    if (!sep) sep = strchr(optarg, ',');
+                    if (!sep) {
+                        fprintf(stderr, "[-] --range must be ADDR:LEN (e.g. 0xE4900000:0x2000)\n");
+                        free(entries);
+                        return 1;
+                    }
+                    uint32_t a = (uint32_t)strtoul(optarg, NULL, 0);
+                    uint32_t l = (uint32_t)strtoul(sep + 1, NULL, 0);
+                    if (append_scan_entry(&entries, &entry_count, &entry_cap, a, l) != 0) {
+                        fprintf(stderr, "[-] Out of memory\n");
+                        free(entries);
+                        return 1;
+                    }
+                    break;
+                }
+                case 1002: list_path = optarg; break;
+                case 1001: cfg.psi_path = optarg; break;
+                case 1020: cfg.skip_psi_sha256 = true; break;
+                case 'v': cfg.verbose = true; break;
+                case 'h': print_usage(argv[0]); free(entries); return 0;
+                default: free(entries); return 1;
+            }
+        }
+
+        if (list_path) {
+            FILE *lf = fopen(list_path, "r");
+            if (!lf) {
+                fprintf(stderr, "[-] Cannot open list %s (%s)\n", list_path, strerror(errno));
+                free(entries);
+                return 1;
+            }
+            char line[512];
+            while (fgets(line, sizeof(line), lf)) {
+                char *p = line;
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '\0' || *p == '\n' || *p == '#') continue;
+                for (char *q = p; *q; q++) {
+                    if (*q == ':' || *q == ',') *q = ' ';
+                }
+                unsigned int a = 0, l = 0;
+                if (sscanf(p, "%x %x", &a, &l) == 2 && l != 0) {
+                    if (append_scan_entry(&entries, &entry_count, &entry_cap, a, l) != 0) {
+                        fprintf(stderr, "[-] Out of memory\n");
+                        fclose(lf);
+                        free(entries);
+                        return 1;
+                    }
+                }
+            }
+            fclose(lf);
+        }
+
+        if (!port) {
+            fprintf(stderr, "[-] Error: Port is required (-p usb)\n");
+            free(entries);
+            return 1;
+        }
+        if (entry_count == 0) {
+            fprintf(stderr, "[-] Error: no ranges. Use -r ADDR:LEN and/or --list <file>\n");
+            free(entries);
+            return 1;
+        }
+
+        transport_t *trans = NULL;
+        flasher_session_t *session = init_session(port, &cfg, &trans);
+        if (!session) {
+            free(entries);
+            return 1;
+        }
+
+        int res = flasher_scan_memory(session, entries, entry_count, out_dir);
+        flasher_destroy(session);
+        transport_destroy(trans);
+        free(entries);
         return res;
     }
 
