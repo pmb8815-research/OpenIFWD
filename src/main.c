@@ -102,6 +102,8 @@ static void print_usage(const char *prog) {
     printf("  dump-mem   -p <port> -a <hex> -l <len> [-o <file>] Alias for dump-memory\n");
     printf("  scan-memory -p <port> --psi <file> -o <dir> -r <addr>:<len> [-r ...] [--list <file>]\n");
     printf("                                    Scan multiple addresses in one RAM Dumper session\n");
+    printf("  scan-pages  -p <port> --psi <file> -o <csv> [--start <hex>] [--end <hex>] [--page-size <hex>]\n");
+    printf("                                    Map mapped 4K/page MMIO pages into CSV\n");
     printf("  ram-boot   -p <port> --bin <file> [--addr 0x60000000] Load & execute binary directly in SDRAM\n");
     printf("  flash    -p <port> [options]      Flash Samsung Star 3 (GT-S5222) firmware\n");
     printf("  flasher-boot -p <port>            Bootstrap & start Open Flasher agent in SDRAM\n");
@@ -134,6 +136,9 @@ static void print_usage(const char *prog) {
     printf("  -l, --len, --length <len>   Length in bytes for memory dump (hex e.g. 0x10000 or decimal)\n");
     printf("  -r, --range <addr>:<len>    Scan range for scan-memory (repeatable)\n");
     printf("  --list <file>               scan-memory list: lines 'addr len' or 'addr:len'\n");
+    printf("  --start <hex>               scan-pages start address (default 0xE0000000)\n");
+    printf("  --end <hex>                 scan-pages end address, exclusive (default 0xF0000000)\n");
+    printf("  --page-size <hex>           scan-pages stride (default 0x1000)\n");
     printf("  -c, --chunk, --chunk-size <size> Chunk size in bytes (default: 2048, max: 2048)\n");
     printf("  --fls <file.fls>        Firmware container (.fls) to flash\n");
     printf("  --code <file.bin>       Raw binary for CODE partition (Part 3, Block 10..)\n");
@@ -181,6 +186,8 @@ static void print_usage(const char *prog) {
     printf("  %s dump-memory -p usb -a 0xFFFF0000 -l 0x10000 -o bootrom_high.bin -v\n", prog);
     printf("  %s scan-memory -p usb --psi S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls \\\n", prog);
     printf("      -o scan_out -r 0xE4900000:0x2000 -r 0xE8000000:0x1000\n");
+    printf("  %s scan-pages -p usb --psi S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls \\\n", prog);
+    printf("      -o mmio_pages.csv --start 0xE0000000 --end 0xF0000000\n");
     printf("  %s ram-boot -p usb --bin my_os.bin --addr 0x60000000\n", prog);
     printf("====================================================================\n");
 }
@@ -739,6 +746,71 @@ int main(int argc, char **argv) {
         flasher_destroy(session);
         transport_destroy(trans);
         free(entries);
+        return res;
+    }
+
+    if (strcmp(cmd, "scan-pages") == 0) {
+        const char *port = NULL;
+        const char *csv_path = "mmio_pages.csv";
+        uint32_t start = 0xE0000000u;
+        uint32_t end   = 0xF0000000u;
+        uint32_t page_size = 0x1000u;
+        flasher_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.baudrate = 115200;
+
+        static struct option long_options[] = {
+            {"port",       required_argument, 0, 'p'},
+            {"baud",       required_argument, 0, 'b'},
+            {"out",        required_argument, 0, 'o'},
+            {"output",     required_argument, 0, 'o'},
+            {"start",      required_argument, 0, 1003},
+            {"end",        required_argument, 0, 1004},
+            {"page-size",  required_argument, 0, 1005},
+            {"psi",        required_argument, 0, 1001},
+            {"skip-psi-sha256", no_argument, 0, 1020},
+            {"skip-psi-check",  no_argument, 0, 1020},
+            {"skip-psi-hash",   no_argument, 0, 1020},
+            {"no-psi-check",    no_argument, 0, 1020},
+            {"verbose",    no_argument,       0, 'v'},
+            {"help",       no_argument,       0, 'h'},
+            {0, 0, 0, 0}
+        };
+
+        optind = 2;
+        int opt, opt_idx = 0;
+        while ((opt = getopt_long(argc, argv, "p:b:o:vh", long_options, &opt_idx)) != -1) {
+            switch (opt) {
+                case 'p': port = optarg; break;
+                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 'o': csv_path = optarg; break;
+                case 1003: start = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 1004: end = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 1005: page_size = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 1001: cfg.psi_path = optarg; break;
+                case 1020: cfg.skip_psi_sha256 = true; break;
+                case 'v': cfg.verbose = true; break;
+                case 'h': print_usage(argv[0]); return 0;
+                default: return 1;
+            }
+        }
+
+        if (!port) {
+            fprintf(stderr, "[-] Error: Port is required (-p usb)\n");
+            return 1;
+        }
+        if (start >= end) {
+            fprintf(stderr, "[-] Error: --start must be < --end\n");
+            return 1;
+        }
+
+        transport_t *trans = NULL;
+        flasher_session_t *session = init_session(port, &cfg, &trans);
+        if (!session) return 1;
+
+        int res = flasher_scan_pages(session, start, end, page_size, csv_path);
+        flasher_destroy(session);
+        transport_destroy(trans);
         return res;
     }
 

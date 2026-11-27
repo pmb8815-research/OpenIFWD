@@ -1259,6 +1259,94 @@ int flasher_scan_memory(flasher_session_t *s, const flasher_scan_entry_t *entrie
     return 0;
 }
 
+int flasher_scan_pages(flasher_session_t *s, uint32_t start, uint32_t end,
+                       uint32_t page_size, const char *csv_path) {
+    if (!s || !csv_path || start >= end) return -1;
+    if (page_size < 4) page_size = 4;
+    if (page_size > 2048) page_size = 2048;
+
+    FILE *f = fopen(csv_path, "w");
+    if (!f) {
+        fprintf(stderr, "[-] Failed to open %s (%s)\n", csv_path, strerror(errno));
+        return -1;
+    }
+    fprintf(f, "page,word0,word1,word2,word3\n");
+
+    printf("\n================================================================================\n");
+    printf("[*] Page-presence scan via one RAM Dumper session\n");
+    printf("[*] Range:      0x%08X..0x%08X\n", start, end);
+    printf("[*] Page size: 0x%X\n", page_size);
+    printf("[*] CSV:        %s\n", csv_path);
+    printf("================================================================================\n");
+
+    if (flasher_start_ram_dumper(s) != 0) {
+        fclose(f);
+        return -1;
+    }
+
+    uint8_t rx[16];
+    uint32_t mapped = 0;
+    uint32_t pages = 0;
+    uint64_t total = ((uint64_t)end - start + page_size - 1) / page_size;
+
+    for (uint64_t a = start; a < end; a += page_size) {
+        uint32_t addr = (uint32_t)a;
+        uint32_t req = (page_size < 16) ? page_size : 16;
+        req &= ~3u;
+        if (req == 0) req = 4;
+
+        uint32_t cmd[4];
+        cmd[0] = 0x44414552; /* READ */
+        cmd[1] = addr;
+        cmd[2] = req;
+        cmd[3] = cmd[0] ^ cmd[1] ^ cmd[2];
+
+        if (transport_write(s->transport, cmd, 16) != 16) {
+            fprintf(stderr, "\n[-] Failed to send READ at 0x%08X\n", addr);
+            fclose(f);
+            return -1;
+        }
+
+        uint32_t got = 0;
+        while (got < req) {
+            int n = transport_read(s->transport, rx + got, req - got, 5000);
+            if (n <= 0) {
+                fprintf(stderr, "\n[-] Timeout at 0x%08X (got %u / %u)\n", addr, got, req);
+                fclose(f);
+                return -1;
+            }
+            got += (uint32_t)n;
+        }
+
+        uint32_t w[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        for (uint32_t i = 0; i + 4 <= req && i < 16; i += 4) {
+            memcpy(&w[i / 4], rx + i, 4);
+        }
+        bool all_ff = true;
+        for (int i = 0; i < 4; i++) {
+            if (w[i] != 0xFFFFFFFFu) all_ff = false;
+        }
+
+        if (!all_ff) {
+            fprintf(f, "0x%08X,0x%08X,0x%08X,0x%08X,0x%08X\n",
+                    addr, w[0], w[1], w[2], w[3]);
+            mapped++;
+        }
+
+        pages++;
+        if ((pages & 0x1FF) == 0) {
+            printf("\r[*] pages %llu/%llu, mapped %u   ",
+                   (unsigned long long)pages, (unsigned long long)total, mapped);
+            fflush(stdout);
+        }
+    }
+
+    fclose(f);
+    printf("\n[+] Page scan complete: %llu pages, %u look mapped; CSV: %s\n\n",
+           (unsigned long long)pages, mapped, csv_path);
+    return 0;
+}
+
 int flasher_dump_nand(flasher_session_t *s, uint32_t start_block, uint32_t block_count, const char *out_path) {
     if (!s || !out_path || block_count == 0) return -1;
     if (start_block + block_count > 1024) {

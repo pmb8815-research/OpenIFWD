@@ -160,6 +160,7 @@ typedef struct {
 int flasher_start_ram_dumper(flasher_session_t *s);
 int flasher_dump_memory(flasher_session_t *s, uint32_t addr, uint32_t len, const char *out_path, uint32_t chunk_size);
 int flasher_scan_memory(flasher_session_t *s, const flasher_scan_entry_t *entries, size_t count, const char *out_dir);
+int flasher_scan_pages(flasher_session_t *s, uint32_t start, uint32_t end, uint32_t page_size, const char *csv_path);
 int flasher_dump_nand(flasher_session_t *s, uint32_t start_block, uint32_t block_count, const char *out_path);
 int flasher_dump_bootrom(flasher_session_t *s, const char *out_path);
 int flasher_dump_nvram(flasher_session_t *s, const char *out_path);
