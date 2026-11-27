@@ -1,6 +1,5 @@
 #include "fls.h"
 #include "protocol.h"
-#include "open_psi.h"
 #include "flasher.h"
 
 #include <stdio.h>
@@ -39,25 +38,6 @@ static void test_protocol_packets(void) {
 
     printf("[+] OpenIFWD packet builder, XOR-8 header checksum, and CRC-16 validated!\n");
     printf("[TEST] OpenIFWD protocol test PASSED!\n");
-}
-
-static void test_open_psi(void) {
-    printf("[TEST] Testing embedded Rust PSI binary...\n");
-
-    assert(open_psi_size > 0 && open_psi_size <= 0xFFFF);
-    assert(memcmp(open_psi_binary + 4, "liHU", 4) == 0);
-    assert(memcmp(open_psi_binary + 60, "CJKT", 4) == 0);
-    uint32_t entry = *(const uint32_t *)(open_psi_binary + 48);
-    assert(entry == 0x00080000);
-
-    /* Verify XOR-8 checksum */
-    uint8_t csum = 0;
-    for (size_t i = 0; i < open_psi_size; i++) csum ^= open_psi_binary[i];
-    assert(csum == open_psi_checksum);
-
-    printf("[+] Embedded Rust Open PSI verified: %zu bytes, XOR-8 0x%02X, load 0x%08X\n",
-           open_psi_size, open_psi_checksum, entry);
-    printf("[TEST] Embedded Rust Open PSI test PASSED!\n");
 }
 
 static void test_fls_parsing(const char *fls_path) {
@@ -551,7 +531,6 @@ static void test_boot_flag_protection_and_geometry(void) {
 int main(int argc, char **argv) {
     printf("=== Running OpenIFWD Unit Tests ===\n");
     test_protocol_packets();
-    test_open_psi();
     test_nvram_safety();
     test_flasher_hexdump();
     test_psi_sha256_verification();

@@ -4,7 +4,6 @@
 #include "fls.h"
 #include "protocol.h"
 #include "transport.h"
-#include "open_psi.h"
 #include "ram_dumper_embedded.h"
 #include "open_flasher_embedded.h"
 

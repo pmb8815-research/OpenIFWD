@@ -2,7 +2,6 @@
 #define _DEFAULT_SOURCE
 
 #include "flasher.h"
-#include "open_psi.h"
 #include "romdumper_embedded.h"
 #include "ram_dumper_embedded.h"
 #include "sha256.h"
