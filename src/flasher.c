@@ -1926,7 +1926,8 @@ int flasher_ofls_id(flasher_session_t *s, uint16_t *out_mfr, uint16_t *out_dev) 
         printf("[+] Samsung OneNAND Flash Detected!\n");
         printf("    Manufacturer ID: 0x%04X (Samsung: %s)\n", mfr, (mfr == 0x00EC) ? "YES" : "NO");
         printf("    Device ID:       0x%04X\n", dev);
-        if (dev == 0x0055) {
+        /* Live GT-S5222 reports 0x0030; some older notes said 0x0055. */
+        if (dev == 0x0030 || dev == 0x0055) {
             printf("    Chip Model:      Samsung KFM1G16Q2C (1Gb / 128MB OneNAND)\n");
         }
         return 0;

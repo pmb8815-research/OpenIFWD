@@ -74,8 +74,8 @@ Block size: 131,072 bytes (128 KB = 64 pages of 2048 bytes). Total: 1024 blocks.
 
 ### 2. Direct OneNAND Operations (`flasher-*`)
 - `flasher-id`: Reads and displays Manufacturer ID (`0x00EC`) and Device ID.
-  The code prints `0x0055` as KFM1G16Q2C; older docs say `0x0030` — trust the
-  value actually returned by the chip.
+  Live GT-S5222 reports **`0x0030`** (KFM1G16Q2C); the code also accepts the
+  older `0x0055` label.
 - `flasher-erase`: Erases a specified range of physical blocks. On failure, decodes and prints hardware status registers:
   - `CTRL_STATUS (0x1E480)`: Erase failure, timeout, or write protection violation.
   - `WP_STATUS (0x1E49C)`: Hardware write protection bits (`US`, `LS`, `LTS`).
