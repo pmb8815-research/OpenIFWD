@@ -628,7 +628,7 @@ int main(int argc, char **argv) {
         printf("    implementer=0x%02X variant=0x%X arch=0x%X part=0x%03X revision=0x%X\n",
                impl, vari, arch, part, rev);
         if (impl == 0x41 && arch == 0xF && part == 0xB76) {
-            printf("    -> ARM1176JZF-S (ARMv6Z), r0p%u, ARM Ltd\n", rev);
+            printf("    -> ARM1176JZF-S (ARMv6KZ), r0p%u, ARM Ltd\n", rev);
         } else if (impl == 0x41 && part == 0x926) {
             printf("    -> part 0x926; see ID registers (c0,c1,* / c0,c2,*), ARM Ltd\n");
         } else {
