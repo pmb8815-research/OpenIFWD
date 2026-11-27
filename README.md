@@ -1,6 +1,6 @@
 # openIFWD
 
-Low-level flashing and diagnostic utility for Infineon PMB8815 (nominal ARMv5TEJ / ARM926EJ-S; vendor images contain ARMv6 `UXTH`, so confirm the core from CP15 Main ID — X-Gold 215 / XMM2150 platform) and Samsung OneNAND flash memory (KFM1G16Q2C) on the Samsung GT-S5222 (Star 3 Duos).
+Low-level flashing and diagnostic utility for Infineon PMB8815 (ARM1176JZF-S / ARMv6Z (MIDR 0x410FB767 r0p7; nominal ARM926EJ-S was wrong); vendor images contain ARMv6 `UXTH`, so confirm the core from CP15 Main ID — X-Gold 215 / XMM2150 platform) and Samsung OneNAND flash memory (KFM1G16Q2C) on the Samsung GT-S5222 (Star 3 Duos).
 
 Communicates under Linux via direct `libusb-1.0` calls (USB bulk endpoints) or
 serial interface (UART / TTY). Two USB identities exist and both can come from

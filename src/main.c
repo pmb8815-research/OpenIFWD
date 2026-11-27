@@ -548,6 +548,95 @@ int main(int argc, char **argv) {
         return res;
     }
 
+    if (strcmp(cmd, "cpuid") == 0) {
+        /* Read CP15 MIDR on target and print it. Requires the CPUID-enabled
+           ram_dumper agent (stashes 0x60070000). Read-only; additive. */
+        const char *port = NULL;
+        flasher_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.baudrate = 115200;
+
+        static struct option long_options[] = {
+            {"port",      required_argument, 0, 'p'},
+            {"baud",      required_argument, 0, 'b'},
+            {"psi",       required_argument, 0, 1001},
+            {"skip-psi-sha256", no_argument, 0, 1020},
+            {"skip-psi-check",  no_argument, 0, 1020},
+            {"skip-psi-hash",   no_argument, 0, 1020},
+            {"no-psi-check",    no_argument, 0, 1020},
+            {"verbose",   no_argument, 0, 'v'},
+            {"help",      no_argument, 0, 'h'}
+        };
+
+        optind = 2;
+        int opt, opt_idx = 0;
+        while ((opt = getopt_long(argc, argv, "p:b:vh", long_options, &opt_idx)) != -1) {
+            switch (opt) {
+                case 'p': port = optarg; break;
+                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 1001: cfg.psi_path = optarg; break;
+                case 1020: cfg.skip_psi_sha256 = true; break;
+                case 'v': cfg.verbose = true; break;
+                case 'h': print_usage(argv[0]); return 0;
+                default: return 1;
+            }
+        }
+
+        if (!port) {
+            fprintf(stderr, "[-] Error: Port is required (-p usb or -p /dev/ttyACM0)\n");
+            return 1;
+        }
+
+        transport_t *trans = NULL;
+        flasher_session_t *session = init_session(port, &cfg, &trans);
+        if (!session) return 1;
+
+        const char *tmp = "/tmp/openifwd_cpuid.bin";
+        const uint32_t CPUID_STASH_ADDR = 0x60070000u;
+        int res = flasher_dump_memory(session, CPUID_STASH_ADDR, 4, tmp, 4);
+        flasher_destroy(session);
+        transport_destroy(trans);
+
+        uint32_t cpuid = 0;
+        int got = 0;
+        if (res == 0) {
+            FILE *f = fopen(tmp, "rb");
+            if (f) {
+                unsigned char b[4] = {0,0,0,0};
+                if (fread(b, 1, 4, f) == 4) {
+                    cpuid = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                            ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+                    got = 1;
+                }
+                fclose(f);
+            }
+            remove(tmp);
+        }
+
+        if (!got) {
+            fprintf(stderr, "[-] Failed to read CPUID from target (res=%d)\n", res);
+            return 1;
+        }
+
+        unsigned impl = (cpuid >> 24) & 0xFF;
+        unsigned vari = (cpuid >> 20) & 0xF;
+        unsigned arch = (cpuid >> 16) & 0xF;
+        unsigned part = (cpuid >> 4) & 0xFFF;
+        unsigned rev  = cpuid & 0xF;
+
+        printf("[*] CP15 MIDR CPUID = 0x%08X\n", cpuid);
+        printf("    implementer=0x%02X variant=0x%X arch=0x%X part=0x%03X revision=0x%X\n",
+               impl, vari, arch, part, rev);
+        if (impl == 0x41 && arch == 0xF && part == 0xB76) {
+            printf("    -> ARM1176JZF-S (ARMv6Z), r0p%u, ARM Ltd\n", rev);
+        } else if (impl == 0x41 && part == 0x926) {
+            printf("    -> part 0x926; see ID registers (c0,c1,* / c0,c2,*), ARM Ltd\n");
+        } else {
+            printf("    -> see ID registers (c0,c1,* / c0,c2,*) for full ISA detail\n");
+        }
+        return 0;
+    }
+
     if (strcmp(cmd, "dump-memory") == 0 || strcmp(cmd, "dump-mem") == 0) {
         const char *port = NULL;
         const char *out_path = "mem_dump.bin";
