@@ -80,8 +80,9 @@ static void print_usage(const char *prog) {
     printf("  unpack   <file.fls> [out_dir]     Extract binary chunks from FLS container\n");
     printf("  scan                              Scan for connected phone TTY ports\n");
     printf("  dump-bootrom -p <port> [-o <file>] Extract 32KB Boot ROM (PMB8815 physical mask ROM 0x00400000)\n");
-    printf("  dump-nvram -p <port> [-o <file>]  Safely backup 1MB NVRAM/EEPROM (IMEI & RF calibrations)\n");
-    printf("  dump-nand  -p <port> -b <block> -c <count> -o <file> Dump raw OneNAND physical flash blocks\n");
+    printf("  dump-nvram -p <port> [-o <file>] [--spare] Safely backup 1MB NVRAM/EEPROM (IMEI & RF calibrations)\n");
+    printf("  dump-nand  -p <port> -b <block> -c <count> -o <file> [--spare] [--errlog <file>]\n");
+    printf("                                    Dump OneNAND blocks (default main area; --spare = 2048+64 raw)\n");
     printf("  dump-memory -p <port> -a <hex> -l <len> -o <file> [-c <chunk>] Read arbitrary memory range\n");
     printf("  dump-mem   -p <port> -a <hex> -l <len> [-o <file>] Alias for dump-memory\n");
     printf("  ram-boot   -p <port> --bin <file> [--addr 0x60000000] Load & execute binary directly in SDRAM\n");
@@ -102,7 +103,9 @@ static void print_usage(const char *prog) {
     printf("  --set <val>             Write 32-bit Boot Status Flag to Block 995 (e.g. 0x00000000, 2)\n");
     printf("  -o, --out, --output <file> Output file for dumps / page read\n");
     printf("  -x, --hex               Display hex dump of read page in console (hexdump -C format)\n");
-    printf("  --spare                 Read and display 64-byte Spare Area (OOB) with ECC parity fields\n");
+    printf("  --spare, --raw          Include the 64-byte Spare Area (OOB): 2112 bytes/page for dumps,\n");
+    printf("                          or display ECC/BBM fields for flasher-read\n");
+    printf("  --errlog <file>         Error log for raw dumps (default: <out>.errlog)\n");
     printf("  -l, --lines <num>       Number of 16-byte hex dump lines to display (default: 8 = 128 bytes)\n");
     printf("  -a, --all, --full       Display full 2048-byte page hex dump (all 128 lines)\n");
     printf("  -i, --in, --input <file> Input file for page write\n");
@@ -154,6 +157,8 @@ static void print_usage(const char *prog) {
     printf("  %s dump-nvram -p /dev/ttyUSB0 -b 115200 -o s5222_nvram_backup.bin -v\n", prog);
     printf("  %s dump-nand -p usb -b 0 -c 1 -o nand_block0_boot.bin -v\n", prog);
     printf("  %s dump-nand -p usb -b 978 -c 8 -o nand_nvram_backup.bin -v\n", prog);
+    printf("  %s dump-nand -p usb -b 0 -c 1024 --spare -o nand_full_raw.bin\n", prog);
+    printf("  %s dump-nvram -p usb --spare -o nvram_raw.bin\n", prog);
     printf("  %s dump-memory -p usb -a 0xFFFF0000 -l 0x10000 -o bootrom_high.bin -v\n", prog);
     printf("  %s ram-boot -p usb --bin my_os.bin --addr 0x60000000\n", prog);
     printf("====================================================================\n");
@@ -462,6 +467,8 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "dump-nvram") == 0) {
         const char *port = NULL;
         const char *out_path = "s5222_nvram_backup.bin";
+        const char *errlog_path = NULL;
+        bool raw_mode = false;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
         cfg.baudrate = 115200;
@@ -475,6 +482,9 @@ int main(int argc, char **argv) {
             {"skip-psi-hash",   no_argument, 0, 1020},
             {"no-psi-check",    no_argument, 0, 1020},
             {"out",       required_argument, 0, 'o'},
+            {"spare",     no_argument,       0, 1060},
+            {"raw",       no_argument,       0, 1060},
+            {"errlog",    required_argument, 0, 1061},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -487,6 +497,8 @@ int main(int argc, char **argv) {
                 case 'p': port = optarg; break;
                 case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'o': out_path = optarg; break;
+                case 1060: raw_mode = true; break;
+                case 1061: errlog_path = optarg; break;
                 case 1001: cfg.psi_path = optarg; break;
                 case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
@@ -499,7 +511,10 @@ int main(int argc, char **argv) {
         flasher_session_t *session = init_session(port, &cfg, &trans);
         if (!session) return 1;
 
-        int res = flasher_dump_nvram(session, out_path);
+        int res = raw_mode
+                ? flasher_dump_nand_raw(session, NVRAM_BLOCK_START, NVRAM_BLOCK_COUNT,
+                                        out_path, errlog_path)
+                : flasher_dump_nvram(session, out_path);
         flasher_destroy(session);
         transport_destroy(trans);
         return res;
@@ -599,6 +614,8 @@ int main(int argc, char **argv) {
         uint32_t start_block = 0;
         uint32_t block_count = 1;
         bool block_set = false;
+        bool raw_mode = false;
+        const char *errlog_path = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
         cfg.baudrate = 115200;
@@ -612,6 +629,9 @@ int main(int argc, char **argv) {
             {"block-count", required_argument, 0, 'c'},
             {"out",         required_argument, 0, 'o'},
             {"output",      required_argument, 0, 'o'},
+            {"spare",       no_argument,       0, 1060},
+            {"raw",         no_argument,       0, 1060},
+            {"errlog",      required_argument, 0, 1061},
             {"psi",         required_argument, 0, 1001},
             {"skip-psi-sha256", no_argument, 0, 1020},
             {"skip-psi-check",  no_argument, 0, 1020},
@@ -640,6 +660,8 @@ int main(int argc, char **argv) {
                 case 1030: cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'c': block_count = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'o': out_path = optarg; break;
+                case 1060: raw_mode = true; break;
+                case 1061: errlog_path = optarg; break;
                 case 1001: cfg.psi_path = optarg; break;
                 case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
@@ -673,7 +695,9 @@ int main(int argc, char **argv) {
         flasher_session_t *session = init_session(port, &cfg, &trans);
         if (!session) return 1;
 
-        int res = flasher_dump_nand(session, start_block, block_count, out_path);
+        int res = raw_mode
+                ? flasher_dump_nand_raw(session, start_block, block_count, out_path, errlog_path)
+                : flasher_dump_nand(session, start_block, block_count, out_path);
         flasher_destroy(session);
         transport_destroy(trans);
         return res;
@@ -900,6 +924,12 @@ int main(int argc, char **argv) {
         uint8_t spare_buf[64];
         int res;
         if (dump_spare) {
+            if (flasher_start_open_flasher(session) != 0) {
+                fprintf(stderr, "[-] Failed to start Open Flasher for spare-area read\n");
+                flasher_destroy(session);
+                transport_destroy(trans);
+                return 1;
+            }
             res = flasher_ofls_read_page_raw(session, block, page, page_buf, spare_buf);
         } else {
             res = flasher_ofls_read_page(session, block, page, page_buf, 2048);

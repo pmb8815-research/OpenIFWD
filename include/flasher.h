@@ -49,6 +49,8 @@ typedef struct {
 
 /* Samsung GT-S5222 OneNAND Partition Map (XSR Layout) */
 #define ONENAND_PAGE_SIZE            2048U
+#define ONENAND_SPARE_SIZE           64U
+#define ONENAND_RAW_PAGE_SIZE        (ONENAND_PAGE_SIZE + ONENAND_SPARE_SIZE) /* 2112 */
 #define ONENAND_PAGES_PER_BLOCK      64U
 #define ONENAND_BLOCK_SIZE           (ONENAND_PAGE_SIZE * ONENAND_PAGES_PER_BLOCK) /* 128 KB */
 
@@ -198,6 +200,8 @@ int flasher_ofls_erase(flasher_session_t *s, uint32_t block, uint32_t count);
 int flasher_ofls_write_page(flasher_session_t *s, uint32_t block, uint32_t page, const uint8_t *data, size_t len);
 int flasher_ofls_read_page(flasher_session_t *s, uint32_t block, uint32_t page, uint8_t *out_data, size_t len);
 int flasher_ofls_read_page_raw(flasher_session_t *s, uint32_t block, uint32_t page, uint8_t *out_data, uint8_t *out_spare);
+int flasher_ofls_read_page_raw_ex(flasher_session_t *s, uint32_t block, uint32_t page, uint8_t *out_data, uint8_t *out_spare, uint32_t *out_status, bool *out_spare_unverified);
+int flasher_dump_nand_raw(flasher_session_t *s, uint32_t start_block, uint32_t block_count, const char *out_path, const char *errlog_path);
 int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *out_spare);
 int flasher_ofls_reset(flasher_session_t *s);
 int flasher_get_boot_flag(flasher_session_t *s, uint32_t *flag_out);

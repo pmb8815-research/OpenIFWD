@@ -1261,6 +1261,172 @@ int flasher_dump_nand(flasher_session_t *s, uint32_t start_block, uint32_t block
     return 0;
 }
 
+int flasher_dump_nand_raw(flasher_session_t *s, uint32_t start_block, uint32_t block_count,
+                          const char *out_path, const char *errlog_path) {
+    if (!s || !out_path || block_count == 0) return -1;
+    if (start_block + block_count > ONENAND_TOTAL_BLOCKS) {
+        fprintf(stderr, "[-] Error: block range %u..%u exceeds %u total blocks\n",
+                start_block, start_block + block_count - 1, ONENAND_TOTAL_BLOCKS);
+        return -1;
+    }
+
+    FILE *fout = fopen(out_path, "wb");
+    if (!fout) {
+        fprintf(stderr, "[-] Failed to open output file: %s (%s)\n", out_path, strerror(errno));
+        return -1;
+    }
+
+    char default_errlog[1024];
+    if (!errlog_path || errlog_path[0] == '\0') {
+        snprintf(default_errlog, sizeof(default_errlog), "%s.errlog", out_path);
+        errlog_path = default_errlog;
+    }
+    FILE *ferr = fopen(errlog_path, "w");
+    if (ferr) {
+        fprintf(ferr, "# PMB8815 raw OneNAND dump error log\n");
+        fprintf(ferr, "# format: block page status rc\n");
+    } else {
+        fprintf(stderr, "[!] Warning: cannot open error log %s (%s)\n", errlog_path, strerror(errno));
+    }
+
+    uint32_t total_pages = block_count * ONENAND_PAGES_PER_BLOCK;
+    uint64_t total_bytes = (uint64_t)total_pages * ONENAND_RAW_PAGE_SIZE;
+
+    printf("\n================================================================================\n");
+    printf("[*] Starting RAW OneNAND Extraction (main + spare) via Open Flasher\n");
+    printf("[*] Block Range:  %u - %u (%u blocks, %u pages)\n",
+           start_block, start_block + block_count - 1, block_count, total_pages);
+    printf("[*] Raw Page:     %u main + %u spare = %u bytes\n",
+           ONENAND_PAGE_SIZE, ONENAND_SPARE_SIZE, ONENAND_RAW_PAGE_SIZE);
+    printf("[*] Output File:  %s\n", out_path);
+    printf("[*] Error Log:    %s\n", errlog_path);
+    printf("================================================================================\n");
+
+    if (flasher_start_open_flasher(s) != 0) {
+        fclose(fout);
+        if (ferr) fclose(ferr);
+        return -1;
+    }
+
+    uint8_t page_buf[ONENAND_PAGE_SIZE];
+    uint8_t spare_buf[ONENAND_SPARE_SIZE];
+    uint32_t pages_done = 0;
+    uint32_t ecc_warn = 0;
+    uint32_t crc_err = 0;
+    uint32_t read_err = 0;
+    bool old_agent_warned = false;
+
+    struct timespec start_time;
+    clock_gettime(CLOCK_MONOTONIC, &start_time);
+
+    for (uint32_t b = 0; b < block_count; b++) {
+        uint32_t block = start_block + b;
+
+        for (uint32_t page = 0; page < ONENAND_PAGES_PER_BLOCK; page++) {
+            uint32_t status = 0;
+            bool spare_unverified = false;
+            int rc = flasher_ofls_read_page_raw_ex(s, block, page, page_buf, spare_buf,
+                                                   &status, &spare_unverified);
+
+            if (rc == 0 || rc == -6) {
+                if (fwrite(page_buf, 1, ONENAND_PAGE_SIZE, fout) != ONENAND_PAGE_SIZE ||
+                    fwrite(spare_buf, 1, ONENAND_SPARE_SIZE, fout) != ONENAND_SPARE_SIZE) {
+                    fprintf(stderr, "\n[-] Failed to write raw page (block %u, page %u)\n", block, page);
+                    fclose(fout);
+                    if (ferr) fclose(ferr);
+                    return -1;
+                }
+
+                if (status == 5) {
+                    ecc_warn++;
+                    if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
+                }
+                if (rc == -6) {
+                    crc_err++;
+                    if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
+                }
+                if (spare_unverified && !old_agent_warned) {
+                    fprintf(stderr, "[!] Warning: agent returned a main-area-only CRC; "
+                                    "spare/OOB integrity is not verified. Reset the device "
+                                    "to load the updated agent.\n");
+                    if (ferr) fprintf(ferr, "# warning: spare CRC not verified (old agent)\n");
+                    old_agent_warned = true;
+                }
+            } else {
+                /* No payload for this page: keep the image size deterministic
+                 * and record the hole in the error log. */
+                memset(page_buf, 0xFF, ONENAND_PAGE_SIZE);
+                memset(spare_buf, 0xFF, ONENAND_SPARE_SIZE);
+                if (fwrite(page_buf, 1, ONENAND_PAGE_SIZE, fout) != ONENAND_PAGE_SIZE ||
+                    fwrite(spare_buf, 1, ONENAND_SPARE_SIZE, fout) != ONENAND_SPARE_SIZE) {
+                    fprintf(stderr, "\n[-] Failed to write placeholder page (block %u, page %u)\n", block, page);
+                    fclose(fout);
+                    if (ferr) fclose(ferr);
+                    return -1;
+                }
+
+                read_err++;
+                if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
+
+                bool fatal = (rc == -1 || rc == -2 || rc == -4 || rc == -5);
+                /* status 7 = OneNAND init failure, 0xFFFFFFFF = unknown command:
+                 * continuing would just produce a full image of 0xFF. */
+                if (rc == -3 && (status == 7 || status == 0xFFFFFFFFU)) {
+                    fatal = true;
+                }
+                if (fatal) {
+                    fprintf(stderr, "\n[-] Fatal raw-read error (rc=%d, status=0x%08X) "
+                                    "at block %u page %u; aborting.\n", rc, status, block, page);
+                    if (ferr) fprintf(ferr, "# aborted at block %u page %u rc=%d status=0x%08X\n",
+                                      block, page, rc, status);
+                    fclose(fout);
+                    if (ferr) fclose(ferr);
+                    return -1;
+                }
+            }
+
+            pages_done++;
+        }
+
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double elapsed = (now.tv_sec - start_time.tv_sec) + (now.tv_nsec - start_time.tv_nsec) / 1e9;
+        double speed_kb = (elapsed > 0.05)
+                ? (((pages_done * (double)ONENAND_RAW_PAGE_SIZE) / 1024.0) / elapsed)
+                : 0.0;
+        int pct = (int)((pages_done * 100ULL) / total_pages);
+        printf("\r[*] RAW NAND Dump: %3d%% (Block %4u/%4u, %u/%u pages, "
+               "ECC %u, CRC %u, read %u, %.1f KB/s)   ",
+               pct, block, start_block + block_count - 1, pages_done, total_pages,
+               ecc_warn, crc_err, read_err, speed_kb);
+        fflush(stdout);
+    }
+
+    fclose(fout);
+    if (ferr) {
+        fprintf(ferr, "# summary: pages=%u ecc=%u crc=%u read_errors=%u\n",
+                pages_done, ecc_warn, crc_err, read_err);
+        fclose(ferr);
+    }
+
+    struct timespec end_time;
+    clock_gettime(CLOCK_MONOTONIC, &end_time);
+    double total_time = (end_time.tv_sec - start_time.tv_sec)
+                      + (end_time.tv_nsec - start_time.tv_nsec) / 1e9;
+    double avg_speed = (total_time > 0.05)
+            ? (((total_bytes / 1024.0) / total_time))
+            : 0.0;
+
+    printf("\n[+] Raw dump complete: %u pages, %llu bytes -> %s\n",
+           pages_done, (unsigned long long)total_bytes, out_path);
+    printf("[+] ECC warnings: %u, CRC errors: %u, read failures: %u\n",
+           ecc_warn, crc_err, read_err);
+    printf("[+] Error log: %s\n", errlog_path);
+    printf("[+] Done in %.2f s (%.1f KB/s)\n\n", total_time, avg_speed);
+
+    return (ecc_warn || crc_err || read_err) ? 2 : 0;
+}
+
 int flasher_dump_bootrom(flasher_session_t *s, const char *out_path) {
     if (!s || !out_path) return -1;
 
@@ -1838,8 +2004,12 @@ int flasher_ofls_read_page(flasher_session_t *s, uint32_t block, uint32_t page, 
     return 0;
 }
 
-int flasher_ofls_read_page_raw(flasher_session_t *s, uint32_t block, uint32_t page, uint8_t *out_data, uint8_t *out_spare) {
+int flasher_ofls_read_page_raw_ex(flasher_session_t *s, uint32_t block, uint32_t page,
+                                  uint8_t *out_data, uint8_t *out_spare,
+                                  uint32_t *out_status, bool *out_spare_unverified) {
     if (!s || !s->transport) return -1;
+    if (out_status) *out_status = 0;
+    if (out_spare_unverified) *out_spare_unverified = false;
 
     ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_PAGE_READ_RAW, block, page};
     if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
@@ -1855,35 +2025,80 @@ int flasher_ofls_read_page_raw(flasher_session_t *s, uint32_t block, uint32_t pa
         return -2;
     }
 
+    if (out_status) *out_status = resp.status;
+
     if (resp.status != 0 && resp.status != 5) {
-        fprintf(stderr, "[-] OFLS Page Read Raw reported error: status=0x%08X\n", resp.status);
+        fprintf(stderr, "[-] OFLS Page Read Raw reported error: status=0x%08X (block %u, page %u)\n",
+                resp.status, block, page);
+        return -3;
+    }
+
+    if (resp.bytes_done != ONENAND_RAW_PAGE_SIZE) {
+        fprintf(stderr, "[-] OFLS Page Read Raw returned unexpected size %u (expected %u)\n",
+                resp.bytes_done, ONENAND_RAW_PAGE_SIZE);
         return -3;
     }
 
     /* 2. Read 2048-byte page data payload */
-    uint8_t page_buf[2048];
-    int pr = transport_read(s->transport, page_buf, 2048, 5000);
-    if (pr != 2048) {
-        fprintf(stderr, "[-] Incomplete page payload received (got %d bytes, expected 2048)\n", pr);
+    uint8_t page_buf[ONENAND_PAGE_SIZE];
+    int pr = transport_read(s->transport, page_buf, ONENAND_PAGE_SIZE, 5000);
+    if (pr != (int)ONENAND_PAGE_SIZE) {
+        fprintf(stderr, "[-] Incomplete page payload received (got %d bytes, expected %u)\n",
+                pr, ONENAND_PAGE_SIZE);
         return -4;
     }
 
     /* 3. Read 64-byte spare area payload */
-    uint8_t spare_buf[64];
-    int sr = transport_read(s->transport, spare_buf, 64, 5000);
-    if (sr != 64) {
-        fprintf(stderr, "[-] Incomplete spare payload received (got %d bytes, expected 64)\n", sr);
+    uint8_t spare_buf[ONENAND_SPARE_SIZE];
+    int sr = transport_read(s->transport, spare_buf, ONENAND_SPARE_SIZE, 5000);
+    if (sr != (int)ONENAND_SPARE_SIZE) {
+        fprintf(stderr, "[-] Incomplete spare payload received (got %d bytes, expected %u)\n",
+                sr, ONENAND_SPARE_SIZE);
         return -5;
     }
 
     if (out_data) {
-        memcpy(out_data, page_buf, 2048);
+        memcpy(out_data, page_buf, ONENAND_PAGE_SIZE);
     }
     if (out_spare) {
-        memcpy(out_spare, spare_buf, 64);
+        memcpy(out_spare, spare_buf, ONENAND_SPARE_SIZE);
     }
 
-    return 0;
+    /* CRC check.
+     * New agent: CRC covers 2048 main + 64 spare (2112 bytes).
+     * Old agent: CRC covered the main area only (2048 bytes); accept it but
+     * report that the spare area was not integrity-checked. */
+    uint8_t raw[ONENAND_RAW_PAGE_SIZE];
+    memcpy(raw, page_buf, ONENAND_PAGE_SIZE);
+    memcpy(raw + ONENAND_PAGE_SIZE, spare_buf, ONENAND_SPARE_SIZE);
+
+    uint32_t crc_raw  = ofls_crc32(raw, ONENAND_RAW_PAGE_SIZE);
+    uint32_t crc_main = ofls_crc32(raw, ONENAND_PAGE_SIZE);
+
+    if (resp.crc32 == crc_raw) {
+        return 0;
+    }
+    if (resp.crc32 == crc_main) {
+        if (out_spare_unverified) *out_spare_unverified = true;
+        return 0;
+    }
+
+    fprintf(stderr, "[-] CRC32 mismatch on raw page read (block %u, page %u): "
+                    "agent=0x%08X raw=0x%08X main=0x%08X\n",
+            block, page, resp.crc32, crc_raw, crc_main);
+    return -6;
+}
+
+int flasher_ofls_read_page_raw(flasher_session_t *s, uint32_t block, uint32_t page,
+                               uint8_t *out_data, uint8_t *out_spare) {
+    bool spare_unverified = false;
+    int rc = flasher_ofls_read_page_raw_ex(s, block, page, out_data, out_spare,
+                                           NULL, &spare_unverified);
+    if (rc == 0 && spare_unverified) {
+        fprintf(stderr, "[!] Warning: agent returned a main-area-only CRC; "
+                        "spare/OOB integrity was not verified (old agent?)\n");
+    }
+    return rc;
 }
 
 int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *out_spare) {

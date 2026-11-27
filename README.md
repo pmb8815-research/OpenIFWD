@@ -1,16 +1,32 @@
 # openIFWD
 
-Low-level flashing and diagnostic utility for Infineon PMB8815 (ARMv5TEJ / ARM926EJ-S, X-Gold 215 / XMM2150 platform) and Samsung OneNAND flash memory (KFM1G16Q2C) on the Samsung GT-S5222 (Star 3 Duos).
+Low-level flashing and diagnostic utility for Infineon PMB8815 (nominal ARMv5TEJ / ARM926EJ-S; vendor images contain ARMv6 `UXTH`, so confirm the core from CP15 Main ID — X-Gold 215 / XMM2150 platform) and Samsung OneNAND flash memory (KFM1G16Q2C) on the Samsung GT-S5222 (Star 3 Duos).
 
-Communicates under Linux via direct `libusb-1.0` calls (USB bulk endpoints of Boot ROM and PSI: `058b:0041`) or serial interface (UART / TTY).
+Communicates under Linux via direct `libusb-1.0` calls (USB bulk endpoints) or
+serial interface (UART / TTY). Two USB identities exist and both can come from
+more than one stage: the mask ROM (`0xE2200000`) selects `0421:0106` or
+`058b:0041` via `SCU+0x70` bit30, and PSI/EBL (DWC2 `0xE4800000`) uses
+`058b:0041`. `058b:0041` alone does not identify the stage.
 
 ---
 
 ## Architecture and Execution Flow
 
 1. **Boot ROM Handshake (USB or UART):**
-   - **USB Mode (`-p usb`):** When powered on with the Volume Down key held, the on-chip mask Boot ROM (`0x00400000`, 32 KB) enters USB download mode (`VID: 058b`, `PID: 0041`). The host synchronizes using an `ATAT` ping-pong handshake and uploads the Primary Stage Initializer (`psi_ram`) to internal SRAM (`0x00080000`).
-   - **UART Mode (`-p /dev/ttyUSB*` / `-p /dev/ttyACM*`, default `-b 115200`):** The silicon Boot ROM polls the serial console (USIF0, 115200 8N1) during the first 20–50 ms after power-on (10 polling attempts). The host continuously transmits `"AT"` (`0x41 0x54`) bursts with 5 ms intervals. Upon matching, Boot ROM responds with a 12-byte telemetry frame (`0xF0 0x0A [telemetry] 0xFF`), reporting Chip ID, silicon revision, SCU configuration, PLL status, and reset cause.
+   - **USB Mode (`-p usb`):** The tool waits for USB identity **`058b:0041`**.
+     That identity can be PSI/EBL on DWC2 (`0xE4800000`) **or** the mask ROM on
+     `0xE2200000` when `SCU+0x70` bit30 is set; the ROM also supports
+     `0421:0106` when bit30 is clear. Confirm from the controller/stage which
+     one answers the `ATAT` handshake. The payload is uploaded to internal SRAM
+     (`0x00080000`).
+   - **UART Mode (`-p /dev/ttyUSB*` / `-p /dev/ttyACM*`, default `-b 115200`):**
+     The host continuously transmits `"AT"` (`0x41 0x54`) bursts with 5 ms
+     intervals. The mask ROM console is **not** USIF0 `0xE0400000`; its ports
+     are `0xE1100000` (1), `0xE1200000` (2), `0xE2100000` (3), TX/RX at
+     `+0x40000`/`+0x80000`. `0xE0400000` is the PSI/application console. The
+     ROM matches the sequence with 10 blocking comparisons (estimated ~20–50 ms
+     window, bounded by timer/WDT), then sends the 12-byte telemetry frame
+     (`0xF0 0x0A … 0xFF`).
 
 2. **In-RAM Flasher Agent (`open_flasher`):**
    Once PSI initializes system clocks and Mobile DDR SDRAM, the host uploads the bare-metal `open_flasher` payload directly to SDRAM (`0x60000000`, entry point `0x60000400`). The agent takes control, initializes the OneNAND controller (`0x40000000`), and transmits an initialization beacon (`RESP` / `PONG`) to Bulk IN endpoint `EP 0x83`.
@@ -30,16 +46,19 @@ Block size: 131,072 bytes (128 KB = 64 pages of 2048 bytes). Total: 1024 blocks.
 |---|---|---|---|
 | 0 | `0x00000000` | 128 KB | BSR: Primary Stage Initializer (`psi_flash`) |
 | 1 | `0x00020000` | 128 KB | Reserved / Boot Configuration |
-| 2..4 | `0x00040000` | 384 KB | SLB (Second Level Bootloader / EBL) |
-| 5..9 | `0x000A0000` | 640 KB | Bootloader partition reserve |
-| 10..331 | `0x00140000` | 41.25 MB | CODE / BSY (system OS image) |
+| 2..9 | `0x00040000` | 1 MB | EBL / loaders (XSR type `0x10`; SLB payload spans blocks 2..4, rest reserved) |
+| 10..331 | `0x00140000` | 40.25 MiB | CODE / BSY (system OS image) |
 | 332..339 | `0x02980000` | 1 MB | CDS / CSC (customer data specifications and region) |
-| 340..977 | `0x02A80000` | 79.75 MB | IFS / DFFS (user filesystem partition) |
+| 340..977 | `0x02A80000` | 79.75 MiB | IFS / DFFS (user filesystem partition) |
 | 978..985 | `0x07A40000` | 1 MB | `DYN_EEP` (NVRAM: RF calibrations, IMEI 1/2) |
-| 986..997 | `0x07B40000` | 1.5 MB | `STATE_EEP` (system calibrations) |
-| 998..1023 | `0x07CC0000` | 3.25 MB | XSR partition tables and metadata |
+| 986..997 | `0x07B40000` | 1.5 MB | `STATIC_EEP` (factory calibrations, product code, IMEI) |
+| 998..1023 | `0x07CC0000` | 3.25 MB | XSR wear-levelling pool, partition tables and metadata |
 
-> **NVRAM Protection:** Blocks 978..1023 are hardware-protected in software by `openIFWD`. Erase and write operations targeting this address range are blocked by both the host and the flasher agent (`IFWD_ERR_NVRAM_PROTECTED` / `0xEE01`) unless overridden with `--force-dangerous-erase`.
+> **NVRAM protection:** the guard is software-side (host + agent), not a hardware
+> lock. It rejects erase/write for blocks 978..1023, with an explicit exception
+> for block 995 (FUS boot flag), and can be bypassed with
+> `--force-dangerous-erase`. The narrower DYN_EEP byte range is
+> `0x07A40000..0x07B40000` (`NVRAM_PROTECTED_START/END` in `flasher.h`).
 
 ---
 
@@ -54,7 +73,9 @@ Block size: 131,072 bytes (128 KB = 64 pages of 2048 bytes). Total: 1024 blocks.
 - **PSI Integrity Check:** Verifies PSI binary SHA-256 against known Samsung GT-S5222 stock hashes, with optional bypass flag (`--skip-psi-sha256`).
 
 ### 2. Direct OneNAND Operations (`flasher-*`)
-- `flasher-id`: Reads and displays Manufacturer ID (`0x00EC`) and Device ID (`0x0055`).
+- `flasher-id`: Reads and displays Manufacturer ID (`0x00EC`) and Device ID.
+  The code prints `0x0055` as KFM1G16Q2C; older docs say `0x0030` — trust the
+  value actually returned by the chip.
 - `flasher-erase`: Erases a specified range of physical blocks. On failure, decodes and prints hardware status registers:
   - `CTRL_STATUS (0x1E480)`: Erase failure, timeout, or write protection violation.
   - `WP_STATUS (0x1E49C)`: Hardware write protection bits (`US`, `LS`, `LTS`).
@@ -68,8 +89,13 @@ Block size: 131,072 bytes (128 KB = 64 pages of 2048 bytes). Total: 1024 blocks.
 
 ### 3. Memory and Firmware Dumps (`dump-*`)
 - `dump-nvram`: Dumps the 1 MB calibration and IMEI area (OneNAND blocks 978..985 / `DYN_EEP`, `0x07A40000`–`0x07B3FFFF`) to a file.
+  - default: main area only (1,048,576 bytes);
+  - `--spare` / `--raw`: main + spare (1,081,344 bytes), per-page CRC and `.errlog`.
 - `dump-bootrom`: Dumps the 32 KB on-chip mask Boot ROM from physical address `0x00400000`.
 - `dump-nand`: Dumps a specified range of OneNAND physical blocks to a binary file.
+  - default: 2048-byte main area per page (128 KB per block);
+  - `--spare` / `--raw`: 2048+64 = 2112 bytes per page (135,168 bytes per block), with CRC32 over main+spare and a per-page error log. This is the mode for a true raw NAND image.
+  - `--errlog <file>`: override the default `<out>.errlog`.
 - `dump-memory`: Dumps an arbitrary physical memory address range over USB.
 
 ### 4. Container Inspection (`info`, `unpack`)
@@ -121,7 +147,9 @@ make test
 - **USB Connection (`-p usb`):**
   1. Disconnect the USB cable, remove battery and SIM card.
   2. Launch `openifwd` command (it waits for the USB device).
-  3. Hold **Volume Down**, insert the micro-USB cable, then reinsert the battery. The Boot ROM registers as `058b:0041`.
+  3. Hold **Volume Down**, insert the micro-USB cable, then reinsert the battery.
+     If the device enumerates as `058b:0041`, it can be PSI/EBL or the mask ROM
+     in bit30 mode; `0421:0106` is ROM-only. Check the stage before assuming.
 - **UART Connection (`-p /dev/ttyUSB0` / `-b 115200`):**
   1. Connect a 3.3V USB-UART adapter (TX/RX) to USIF0 (or micro-USB with JIG resistor 523 kΩ between ID and GND).
   2. Launch `openifwd` with `-p /dev/ttyUSB0` (it continuously broadcasts `"AT"` probe bursts).
@@ -182,12 +210,16 @@ sudo ./openifwd flasher-read -p usb -b 2 --page 0 --hex --all
 ```bash
 # Dump NVRAM (RF calibrations and IMEI, OneNAND blocks 978..985, 1 MB):
 sudo ./openifwd dump-nvram -p usb -o nvram_backup.bin
+sudo ./openifwd dump-nvram -p usb --spare -o nvram_raw.bin   # main+spare, 1,081,344 B
 
 # Dump 32 KB hardware mask Boot ROM:
 sudo ./openifwd dump-bootrom -p usb -o bootrom_pmb8815_32k.bin
 
-# Dump first 10 blocks of OneNAND:
+# Dump first 10 blocks of OneNAND (main area only):
 sudo ./openifwd dump-nand -p usb -b 0 -c 10 -o nand_blocks_0_9.bin
+
+# Full raw OneNAND: all 1024 blocks, 2112 B/page, 138,412,032 B + errlog
+sudo ./openifwd dump-nand -p usb -b 0 -c 1024 --spare -o nand_full_raw.bin
 ```
 
 ### 9. Inspect FLS Container
