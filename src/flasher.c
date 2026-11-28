@@ -1445,6 +1445,91 @@ int flasher_dump_nand(flasher_session_t *s, uint32_t start_block, uint32_t block
     return 0;
 }
 
+int flasher_dump_otp(flasher_session_t *s, uint32_t page_start, uint32_t page_count, const char *out_path) {
+    if (!s || !out_path || page_count == 0) return -1;
+    if (page_start + page_count > ONENAND_OTP_PAGES) {
+        fprintf(stderr, "[-] Error: OTP page range %u..%u exceeds %u pages\n",
+                page_start, page_start + page_count - 1, ONENAND_OTP_PAGES);
+        return -1;
+    }
+
+    FILE *fout = fopen(out_path, "wb");
+    if (!fout) {
+        fprintf(stderr, "[-] Failed to open output file: %s (%s)\n", out_path, strerror(errno));
+        return -1;
+    }
+
+    printf("\n================================================================================\n");
+    printf("[*] Reading OneNAND OTP area via Standalone RAM Dumper\n");
+    printf("[*] The OTP area is one block-sized region outside the 1024 user blocks;\n");
+    printf("[*] it is read-only here and never appears in a normal block dump.\n");
+    printf("[*] Pages:  %u - %u (%u pages, %u bytes)\n",
+           page_start, page_start + page_count - 1, page_count, page_count * 2048);
+    printf("[*] Output: %s\n", out_path);
+    printf("================================================================================\n");
+
+    if (flasher_start_ram_dumper(s) != 0) {
+        fclose(fout);
+        return -1;
+    }
+
+    uint8_t page_buf[2048];
+    uint32_t all_ff_pages = 0;
+
+    for (uint32_t p = 0; p < page_count; p++) {
+        uint32_t page = page_start + p;
+
+        uint32_t cmd_buf[4];
+        cmd_buf[0] = MAGIC_CMD_OTP_READ;
+        cmd_buf[1] = page;
+        cmd_buf[2] = 0;
+        cmd_buf[3] = cmd_buf[0] ^ cmd_buf[1] ^ cmd_buf[2];
+
+        if (transport_write(s->transport, cmd_buf, 16) != 16) {
+            fprintf(stderr, "\n[-] Failed to send OTP READ command (page %u)\n", page);
+            fclose(fout);
+            return -1;
+        }
+
+        uint32_t read_bytes = 0;
+        while (read_bytes < 2048) {
+            int n = transport_read(s->transport, page_buf + read_bytes, 2048 - read_bytes, 4000);
+            if (n <= 0) {
+                fprintf(stderr, "\n[-] Timeout reading OTP page %u (got %u / 2048 bytes)\n",
+                        page, read_bytes);
+                fclose(fout);
+                return -1;
+            }
+            read_bytes += (uint32_t)n;
+        }
+
+        bool blank = true;
+        for (size_t i = 0; i < sizeof(page_buf); i++) {
+            if (page_buf[i] != 0xFF) { blank = false; break; }
+        }
+        if (blank) all_ff_pages++;
+
+        if (fwrite(page_buf, 1, 2048, fout) != 2048) {
+            fprintf(stderr, "\n[-] Failed to write page to output file\n");
+            fclose(fout);
+            return -1;
+        }
+
+        printf("\r[*] OTP Progress: %3u%% (Page %2u/63, %u/%u blank)   ",
+               (unsigned)(((p + 1) * 100U) / page_count), page, all_ff_pages, page_count);
+        fflush(stdout);
+    }
+
+    fclose(fout);
+    printf("\n[+] OTP read complete: %u pages -> %s\n", page_count, out_path);
+    if (all_ff_pages == page_count) {
+        printf("[!] Every page came back 0xFF. Either the OTP area is blank or the\n");
+        printf("[!] OTP Access sequence did not take effect on this device.\n");
+    }
+    printf("\n");
+    return 0;
+}
+
 int flasher_dump_nand_raw(flasher_session_t *s, uint32_t start_block, uint32_t block_count,
                           const char *out_path, const char *errlog_path) {
     if (!s || !out_path || block_count == 0) return -1;

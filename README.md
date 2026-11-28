@@ -88,10 +88,14 @@ Block size: 131,072 bytes (128 KB = 64 pages of 2048 bytes). Total: 1024 blocks.
 - `flasher-boot`: Uploads and executes `open_flasher` in RAM without touching flash memory.
 
 ### 3. Memory and Firmware Dumps (`dump-*`)
-- `dump-nvram`: Dumps the 1 MB calibration and IMEI area (OneNAND blocks 978..985 / `DYN_EEP`, `0x07A40000`–`0x07B3FFFF`) to a file.
+- `dump-nvram`: Dumps the 1 MB RF calibration area (OneNAND blocks 978..985 / `DYN_EEP`, `0x07A40000`–`0x07B3FFFF`) to a file. The IMEI is not in these blocks.
   - default: main area only (1,048,576 bytes);
   - `--spare` / `--raw`: main + spare (1,081,344 bytes), per-page CRC and `.errlog`.
 - `dump-bootrom`: Dumps the 32 KB on-chip mask Boot ROM from physical address `0x00400000`.
+- `dump-otp`: Reads the OneNAND OTP area (one block-sized region outside the 1024 user blocks). It sends the `OTP Access` command (`0x65`), loads pages with the normal `Load` command (`0x00`) and always resets the NAND core afterwards. This path is read-only.
+  - default: all 64 pages (128 KB) to `s5222_otp.bin`;
+  - `-P <page>` / `-c <count>`: page range.
+  - If every page is `0xFF` the tool says so: that can mean a blank OTP area or an `OTP Access` sequence this device did not accept.
 - `dump-nand`: Dumps a specified range of OneNAND physical blocks to a binary file.
   - default: 2048-byte main area per page (128 KB per block);
   - `--spare` / `--raw`: 2048+64 = 2112 bytes per page (135,168 bytes per block), with CRC32 over main+spare and a per-page error log. This is the mode for a true raw NAND image.
@@ -208,12 +212,16 @@ sudo ./openifwd flasher-read -p usb -b 2 --page 0 --hex --all
 
 ### 8. Memory and Partition Dumps
 ```bash
-# Dump NVRAM (RF calibrations and IMEI, OneNAND blocks 978..985, 1 MB):
+# Dump NVRAM (RF calibrations, OneNAND blocks 978..985, 1 MB):
 sudo ./openifwd dump-nvram -p usb -o nvram_backup.bin
 sudo ./openifwd dump-nvram -p usb --spare -o nvram_raw.bin   # main+spare, 1,081,344 B
 
 # Dump 32 KB hardware mask Boot ROM:
 sudo ./openifwd dump-bootrom -p usb -o bootrom_pmb8815_32k.bin
+
+# Read the OneNAND OTP area (read-only, outside the 1024 blocks):
+sudo ./openifwd dump-otp -p usb -o s5222_otp.bin
+sudo ./openifwd dump-otp -p usb -P 0 -c 8 -o otp_pages_0_7.bin
 
 # Dump first 10 blocks of OneNAND (main area only):
 sudo ./openifwd dump-nand -p usb -b 0 -c 10 -o nand_blocks_0_9.bin

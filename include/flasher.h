@@ -96,9 +96,11 @@ typedef struct {
 #define ONENAND_BOOT_FLAG_OFFSET     0x7FCU
 #define ONENAND_IS_PROTECTED_BLOCK(b) (((uint32_t)(b)) >= ONENAND_PROTECTED_BLOCK_START && ((uint32_t)(b)) != ONENAND_BOOT_FLAG_BLOCK)
 #define ONENAND_TOTAL_BLOCKS         1024U
+#define ONENAND_OTP_PAGES            64U
 
 /* Magic Tokens for RAM Dumper */
 #define MAGIC_CMD_DUMP_BOOTROM       0x42524F4D /* "BROM" */
+#define MAGIC_CMD_OTP_READ           0x5250544F /* "OTPR" */
 
 static inline bool is_flash_range_safe(uint32_t addr, uint32_t length) {
     uint32_t end = addr + length;
@@ -162,6 +164,7 @@ int flasher_dump_memory(flasher_session_t *s, uint32_t addr, uint32_t len, const
 int flasher_scan_memory(flasher_session_t *s, const flasher_scan_entry_t *entries, size_t count, const char *out_dir);
 int flasher_scan_pages(flasher_session_t *s, uint32_t start, uint32_t end, uint32_t page_size, const char *csv_path);
 int flasher_dump_nand(flasher_session_t *s, uint32_t start_block, uint32_t block_count, const char *out_path);
+int flasher_dump_otp(flasher_session_t *s, uint32_t page_start, uint32_t page_count, const char *out_path);
 int flasher_dump_bootrom(flasher_session_t *s, const char *out_path);
 int flasher_dump_nvram(flasher_session_t *s, const char *out_path);
 int flasher_boot_ram(flasher_session_t *s, uint32_t ram_addr, const uint8_t *data, size_t size);

@@ -95,7 +95,9 @@ static void print_usage(const char *prog) {
     printf("  unpack   <file.fls> [out_dir]     Extract binary chunks from FLS container\n");
     printf("  scan                              Scan for connected phone TTY ports\n");
     printf("  dump-bootrom -p <port> [-o <file>] Extract 32KB Boot ROM (PMB8815 physical mask ROM 0x00400000)\n");
-    printf("  dump-nvram -p <port> [-o <file>] [--spare] Safely backup 1MB NVRAM/EEPROM (IMEI & RF calibrations)\n");
+    printf("  dump-nvram -p <port> [-o <file>] [--spare] Safely backup 1MB NVRAM/EEPROM (RF calibration data)\n");
+    printf("  dump-otp   -p <port> [-o <file>] [-P <page>] [-c <count>]\n");
+    printf("                                    Read the OneNAND OTP area (read-only, outside the 1024 blocks)\n");
     printf("  dump-nand  -p <port> -b <block> -c <count> -o <file> [--spare] [--errlog <file>]\n");
     printf("                                    Dump OneNAND blocks (default main area; --spare = 2048+64 raw)\n");
     printf("  dump-memory -p <port> -a <hex> -l <len> -o <file> [-c <chunk>] Read arbitrary memory range\n");
@@ -183,6 +185,7 @@ static void print_usage(const char *prog) {
     printf("  %s dump-nand -p usb -b 978 -c 8 -o nand_nvram_backup.bin -v\n", prog);
     printf("  %s dump-nand -p usb -b 0 -c 1024 --spare -o nand_full_raw.bin\n", prog);
     printf("  %s dump-nvram -p usb --spare -o nvram_raw.bin\n", prog);
+    printf("  %s dump-otp   -p usb -o s5222_otp.bin\n", prog);
     printf("  %s dump-memory -p usb -a 0xFFFF0000 -l 0x10000 -o bootrom_high.bin -v\n", prog);
     printf("  %s scan-memory -p usb --psi S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls \\\n", prog);
     printf("      -o scan_out -r 0xE4900000:0x2000 -r 0xE8000000:0x1000\n");
@@ -544,6 +547,58 @@ int main(int argc, char **argv) {
                 ? flasher_dump_nand_raw(session, NVRAM_BLOCK_START, NVRAM_BLOCK_COUNT,
                                         out_path, errlog_path)
                 : flasher_dump_nvram(session, out_path);
+        flasher_destroy(session);
+        transport_destroy(trans);
+        return res;
+    }
+
+    if (strcmp(cmd, "dump-otp") == 0) {
+        const char *port = NULL;
+        const char *out_path = "s5222_otp.bin";
+        uint32_t page_start = 0;
+        uint32_t page_count = ONENAND_OTP_PAGES;
+        flasher_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.baudrate = 115200;
+
+        static struct option long_options[] = {
+            {"port",      required_argument, 0, 'p'},
+            {"baud",      required_argument, 0, 'b'},
+            {"psi",       required_argument, 0, 1001},
+            {"skip-psi-sha256", no_argument, 0, 1020},
+            {"skip-psi-check",  no_argument, 0, 1020},
+            {"skip-psi-hash",   no_argument, 0, 1020},
+            {"no-psi-check",    no_argument, 0, 1020},
+            {"out",       required_argument, 0, 'o'},
+            {"page",      required_argument, 0, 'P'},
+            {"count",     required_argument, 0, 'c'},
+            {"verbose",   no_argument,       0, 'v'},
+            {"help",      no_argument,       0, 'h'},
+            {0, 0, 0, 0}
+        };
+
+        optind = 2;
+        int opt, opt_idx = 0;
+        while ((opt = getopt_long(argc, argv, "p:b:o:P:c:vh", long_options, &opt_idx)) != -1) {
+            switch (opt) {
+                case 'p': port = optarg; break;
+                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 'o': out_path = optarg; break;
+                case 'P': page_start = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 'c': page_count = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 1001: cfg.psi_path = optarg; break;
+                case 1020: cfg.skip_psi_sha256 = true; break;
+                case 'v': cfg.verbose = true; break;
+                case 'h': print_usage(argv[0]); return 0;
+                default: return 1;
+            }
+        }
+
+        transport_t *trans = NULL;
+        flasher_session_t *session = init_session(port, &cfg, &trans);
+        if (!session) return 1;
+
+        int res = flasher_dump_otp(session, page_start, page_count, out_path);
         flasher_destroy(session);
         transport_destroy(trans);
         return res;
