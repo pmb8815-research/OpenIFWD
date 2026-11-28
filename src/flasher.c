@@ -3110,6 +3110,27 @@ static int flasher_flash_fixed_layout_container(flasher_session_t *s, fls_file_t
     return 0;
 }
 
+/* Map a file name to its partition. Shared by the container path and by the
+ * raw-image fallback so a non-FLS .dffs/IFS image never lands in CODE. */
+static void flasher_partition_for_path(const char *path, uint32_t *start_block,
+                                       uint32_t *max_blocks, const char **label) {
+    if (strstr(path, "dffs") || strstr(path, "DFFS") ||
+        strstr(path, "ifs") || strstr(path, "IFS")) {
+        *start_block = ONENAND_PART_IFS_START;
+        *max_blocks  = ONENAND_PART_IFS_BLOCKS;
+        *label       = "IFS/DFFS";
+    } else if (strstr(path, "cds") || strstr(path, "CDS") ||
+               strstr(path, "csc") || strstr(path, "CSC")) {
+        *start_block = ONENAND_PART_CSC_START;
+        *max_blocks  = ONENAND_PART_CSC_BLOCKS;
+        *label       = "CSC/CDS";
+    } else {
+        *start_block = ONENAND_PART_CODE_START;
+        *max_blocks  = ONENAND_PART_CODE_BLOCKS;
+        *label       = "CODE/BSY";
+    }
+}
+
 int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
     if (!s || !fls_path || access(fls_path, R_OK) != 0) {
         fprintf(stderr, "[-] Cannot access FLS container: %s (%s)\n", fls_path ? fls_path : "<null>", strerror(errno));
@@ -3124,8 +3145,12 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
     printf("\n[*] Processing FLS container: %s\n", fls_path);
     fls_file_t *fls = fls_open(fls_path);
     if (!fls) {
-        fprintf(stderr, "[*] Note: %s is not an FLS container; attempting direct raw partition flash to CODE\n", fls_path);
-        return flasher_flash_binary_to_partition(s, fls_path, ONENAND_PART_CODE_START, ONENAND_PART_CODE_BLOCKS, "CODE");
+        uint32_t sb, mb;
+        const char *lbl;
+        flasher_partition_for_path(fls_path, &sb, &mb, &lbl);
+        fprintf(stderr, "[*] Note: %s is not an FLS container; attempting direct raw partition flash to [%s] at Block %u\n",
+                fls_path, lbl, sb);
+        return flasher_flash_binary_to_partition(s, fls_path, sb, mb, lbl);
     }
 
     /* Safety: a PSI/BSR container is NOT a CODE/CSC/IFS partition image.
@@ -3139,19 +3164,9 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
     }
 
     /* Determine partition mapping based on file name or TOC */
-    uint32_t start_block = ONENAND_PART_CODE_START;
-    uint32_t max_blocks  = ONENAND_PART_CODE_BLOCKS;
-    const char *label    = "CODE/BSY";
-
-    if (strstr(fls_path, "dffs") || strstr(fls_path, "DFFS") || strstr(fls_path, "ifs") || strstr(fls_path, "IFS")) {
-        start_block = ONENAND_PART_IFS_START;
-        max_blocks  = ONENAND_PART_IFS_BLOCKS;
-        label       = "IFS/DFFS";
-    } else if (strstr(fls_path, "cds") || strstr(fls_path, "CDS") || strstr(fls_path, "csc") || strstr(fls_path, "CSC")) {
-        start_block = ONENAND_PART_CSC_START;
-        max_blocks  = ONENAND_PART_CSC_BLOCKS;
-        label       = "CSC/CDS";
-    }
+    uint32_t start_block, max_blocks;
+    const char *label;
+    flasher_partition_for_path(fls_path, &start_block, &max_blocks, &label);
 
     const fls_chunk_info_t *chunks[32];
     size_t n_chunks = fls_find_all_chunks(fls, FLS_TAG_IMAGE_DATA, chunks, 32);
@@ -3173,19 +3188,28 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
     printf("[*] Found %zu flashable image chunk(s) in %s (Targeting [%s] starting at Block %u)\n",
            n_chunks, fls_path, label, start_block);
 
-    /* A .dffs customization file is a file-level IDF@ container, NOT a raw IFS
-     * partition image. Raw-writing it would overwrite the XSR2/FAT layout. It
-     * has to be applied by a filesystem/DFFS writer, which openIFWD does not
-     * implement yet. */
-    if (start_block == ONENAND_PART_IFS_START && n_chunks > 0) {
+    /* A .dffs customization file is a file-level IDF@ container, NOT a raw
+     * partition image for any target. Raw-writing it would overwrite the
+     * XSR2/FAT layout (or CODE, if the filename did not identify the target).
+     * It has to be applied by a filesystem/DFFS writer, which openIFWD does
+     * not implement yet. */
+    if (n_chunks > 0) {
         size_t n = 0;
         const uint8_t *p = fls_get_image_data(fls, chunks[0], &n);
-        if (p && n >= 16 && memcmp(p + 12, "IDF@", 4) == 0) {
-            fprintf(stderr, "[-] %s is a DFFS file container (IDF@), not a raw IFS image.\n", fls_path);
-            fprintf(stderr, "[-] Applying it requires an IFS/DFFS writer; raw-writing would corrupt IFS.\n");
-            fprintf(stderr, "[-] Refusing. Use the official tool for the customization step.\n");
-            fls_close(fls);
-            return -1;
+        if (p && n >= 16) {
+            if (memcmp(p + 12, "IDF@", 4) == 0) {
+                fprintf(stderr, "[-] %s is a DFFS file container (IDF@), not a raw partition image.\n", fls_path);
+                fprintf(stderr, "[-] Applying it requires an IFS/DFFS writer; raw-writing would corrupt IFS.\n");
+                fprintf(stderr, "[-] Refusing. Use the official tool for the customization step.\n");
+                fls_close(fls);
+                return -1;
+            }
+            if (memcmp(p + 12, "CJKT", 4) == 0 && start_block != ONENAND_PART_CSC_START) {
+                fprintf(stderr, "[-] %s is a CDS (CJKT) container; its target is the CSC partition.\n", fls_path);
+                fprintf(stderr, "[-] Refusing to write it to [%s] at Block %u; use --cds.\n", label, start_block);
+                fls_close(fls);
+                return -1;
+            }
         }
     }
 
