@@ -255,6 +255,88 @@ static void test_fls_payload_extraction(void) {
     printf("[TEST] Pure payload extraction test PASSED!\n");
 }
 
+static void test_cds_csc_layout(void) {
+    printf("[TEST] Testing CDS/CSC partition layout against the working dump...\n");
+
+    fls_file_t *cds = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_CDS.fls");
+    assert(cds != NULL);
+    const fls_chunk_info_t *c = fls_find_chunk(cds, FLS_TAG_IMAGE_DATA);
+    assert(c != NULL);
+    size_t n = 0;
+    const uint8_t *p = fls_get_image_data(cds, c, &n);
+    assert(p != NULL && n == 346452);
+    assert(memcmp(p + 12, "CJKT", 4) == 0);
+
+    const char *part_path = "/home/iquxae/Projects/gt-s5222_dev/reverse_samsungstar3/dumps/partitions/part_4_type0x15_332_8.bin";
+    FILE *f = fopen(part_path, "rb");
+    assert(f != NULL);
+    size_t part_len = ONENAND_PART_CSC_BLOCKS * ONENAND_BLOCK_SIZE;
+    uint8_t *part = malloc(part_len);
+    assert(part != NULL);
+    assert(fread(part, 1, part_len, f) == part_len);
+    fclose(f);
+
+    /* CDS payload starts at CSC +0x800; the first 0x800 bytes are the header. */
+    assert(memcmp(part + 0x800, p, n) == 0);
+    for (size_t i = 0x800 + n; i < part_len; i++) assert(part[i] == 0xFF);
+    uint32_t blocks = (uint32_t)((0x800 + n + ONENAND_BLOCK_SIZE - 1) / ONENAND_BLOCK_SIZE);
+    assert(blocks == 3);
+    free(part);
+    fls_close(cds);
+
+    /* The .dffs customization file is a file-level IDF@ container, not a raw
+     * IFS image; raw-writing it would corrupt the IFS filesystem. */
+    fls_file_t *dffs = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222OXEMJ1_CSC.dffs");
+    assert(dffs != NULL);
+    c = fls_find_chunk(dffs, FLS_TAG_IMAGE_DATA);
+    assert(c != NULL);
+    p = fls_get_image_data(dffs, c, &n);
+    assert(p != NULL && n == 49514884);
+    assert(memcmp(p + 12, "IDF@", 4) == 0);
+    fls_close(dffs);
+
+    printf("[+] CDS payload at CSC +0x800 (3 blocks); .dffs is IDF@, not raw IFS\n");
+    printf("[TEST] CDS/CSC layout PASSED!\n");
+}
+
+static void test_bsy_code_layout(void) {
+    printf("[TEST] Testing BSY/CODE partition layout against the working dump...\n");
+
+    fls_file_t *bsy = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_BSY.fls");
+    assert(bsy != NULL);
+    const fls_chunk_info_t *chunks[8];
+    size_t nch = fls_find_all_chunks(bsy, FLS_TAG_IMAGE_DATA, chunks, 8);
+    assert(nch == 2);
+
+    size_t n0 = 0, n1 = 0;
+    const uint8_t *p0 = fls_get_image_data(bsy, chunks[0], &n0);
+    const uint8_t *p1 = fls_get_image_data(bsy, chunks[1], &n1);
+    assert(p0 != NULL && p1 != NULL);
+    assert(n0 == 6525748 && n1 == 30082376);
+
+    const char *part_path = "/home/iquxae/Projects/gt-s5222_dev/reverse_samsungstar3/dumps/partitions/part_3_type0x01_10_322.bin";
+    FILE *f = fopen(part_path, "rb");
+    assert(f != NULL);
+    size_t part_len = ONENAND_PART_CODE_BLOCKS * ONENAND_BLOCK_SIZE;
+    uint8_t *part = malloc(part_len);
+    assert(part != NULL);
+    assert(fread(part, 1, part_len, f) == part_len);
+    fclose(f);
+
+    /* Header is preserved; chunk 0 at +0x1000, chunk 1 at +0x63B000. */
+    assert(memcmp(part + 0x1000, p0, n0) == 0);
+    size_t off1 = (0x1000 + n0 + 0xFFF) & ~(size_t)0xFFF;
+    assert(off1 == 0x63B000);
+    assert(memcmp(part + off1, p1, n1) == 0);
+    assert(memcmp(part, p0, 0x1000) != 0);
+    for (size_t i = off1 + n1; i < part_len; i++) assert(part[i] == 0xFF);
+    free(part);
+    fls_close(bsy);
+
+    printf("[+] BSY chunks at CODE +0x1000 and +0x63B000; tail is 0xFF\n");
+    printf("[TEST] BSY/CODE layout PASSED!\n");
+}
+
 static void test_nvram_safety(void) {
     printf("[TEST] Testing NVRAM memory safety protection (is_flash_range_safe)...\n");
 
@@ -547,6 +629,8 @@ int main(int argc, char **argv) {
     test_firmware_structure();
     test_flash_sections();
     test_fls_payload_extraction();
+    test_cds_csc_layout();
+    test_bsy_code_layout();
 
     printf("=== All Tests Passed Successfully! ===\n");
     return 0;

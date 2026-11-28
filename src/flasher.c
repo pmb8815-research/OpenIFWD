@@ -2525,10 +2525,26 @@ int flasher_flash_binary_to_partition(flasher_session_t *s, const char *bin_path
         return -1;
     }
 
-    /* Refuse to program a Block-0-sized BSR/PSI image into a data partition. */
     uint8_t probe[8];
     size_t probe_n = fread(probe, 1, sizeof(probe), f);
     rewind(f);
+
+    /* A .fls/.dffs container is not a raw partition image. Writing one here
+     * would copy its header/28-byte subheader as if it were partition data. */
+    if (probe_n >= 8) {
+        uint32_t tag0 = (uint32_t)probe[0] | ((uint32_t)probe[1] << 8) |
+                        ((uint32_t)probe[2] << 16) | ((uint32_t)probe[3] << 24);
+        uint32_t len0 = (uint32_t)probe[4] | ((uint32_t)probe[5] << 8) |
+                        ((uint32_t)probe[6] << 16) | ((uint32_t)probe[7] << 24);
+        if (tag0 == FLS_TAG_FILE_HDR && len0 >= 12) {
+            fprintf(stderr, "[-] ERROR: %s is an FLS/DFFS container, not a raw partition image.\n", bin_path);
+            fprintf(stderr, "[-] Use --fls / --cds / --dffs for containers, or a raw partition dump here.\n");
+            fclose(f);
+            return -1;
+        }
+    }
+
+    /* Refuse to program a Block-0-sized BSR/PSI image into a data partition. */
     if (start_block != ONENAND_PART_BSR_START && payload_has_bsr_magic(probe, probe_n) &&
         file_sz <= (long)ONENAND_BLOCK_SIZE) {
         fprintf(stderr, "[-] ERROR: %s starts with a BSR/PSI header ('liHU' at +4).\n", bin_path);
@@ -2956,32 +2972,39 @@ int flasher_flash_slb(flasher_session_t *s, const char *slb_path) {
     return 0;
 }
 
-/* CODE partition layout (Blocks 10..331), verified byte-for-byte against the
- * working dump:
+/* Fixed-layout partition writer, verified byte-for-byte against the working
+ * dump:
  *
- *   0x0000 .. 0x0FFF  partition header / FAT superblock (must be preserved)
- *   0x1000 ..         Tag 12 payloads, each aligned to the next 0x1000 byte
- *                     boundary
+ *   CODE (Blocks 10..331): 0x1000-byte header, then Tag 12 payloads starting
+ *     at 0x1000, each aligned to the next 0x1000 boundary. BSY.fls carries
+ *     two chunks (boot ~6.5 MB + system ~30 MB).
+ *   CSC  (Blocks 332..339): 0x800-byte header, then the CDS payload at 0x800.
  *
- * BSY.fls carries two Tag 12 chunks (boot ~6.5 MB + system ~30 MB). The old
- * generic writer put the first chunk at offset 0 (destroying the header) and
- * the second at the next block boundary (0x640000) instead of 0x63B000. */
-static int flasher_flash_code_container(flasher_session_t *s, fls_file_t *fls,
-                                        const fls_chunk_info_t **chunks, size_t n_chunks) {
-    const size_t hdr_size = 0x1000;
-    const size_t align    = 0x1000;
+ * The header is read from the live partition and preserved. Writing payloads
+ * at offset 0 (the old generic writer) destroys it. */
+static int flasher_flash_fixed_layout_container(flasher_session_t *s, fls_file_t *fls,
+                                                const fls_chunk_info_t **chunks, size_t n_chunks,
+                                                uint32_t start_block, uint32_t max_blocks,
+                                                size_t hdr_size, size_t align,
+                                                const char *label) {
     uint8_t hdr[0x1000];
     bool have_hdr = true;
 
+    if (hdr_size == 0 || hdr_size > sizeof(hdr) ||
+        (hdr_size % ONENAND_PAGE_SIZE) != 0 || align == 0) {
+        fprintf(stderr, "[-] Internal error: bad layout for [%s]\n", label);
+        return -1;
+    }
+
     for (uint32_t hp = 0; hp < (uint32_t)(hdr_size / ONENAND_PAGE_SIZE); hp++) {
-        int rc = flasher_ofls_read_page(s, ONENAND_PART_CODE_START, hp,
+        int rc = flasher_ofls_read_page(s, start_block, hp,
                                         hdr + hp * ONENAND_PAGE_SIZE,
                                         ONENAND_PAGE_SIZE);
         if (rc != 0 && rc != 5) have_hdr = false;
     }
     if (!have_hdr) {
-        fprintf(stderr, "[-] Cannot read CODE header (Block %u, pages 0..1); refusing to erase it.\n",
-                ONENAND_PART_CODE_START);
+        fprintf(stderr, "[-] Cannot read %s header (Block %u); refusing to erase it.\n",
+                label, start_block);
         return -1;
     }
     bool header_erased = true;
@@ -2989,8 +3012,8 @@ static int flasher_flash_code_container(flasher_session_t *s, fls_file_t *fls,
         if (hdr[i] != 0xFF) { header_erased = false; break; }
     }
     if (header_erased) {
-        fprintf(stderr, "[-] CODE header at Block %u is erased (all 0xFF); restore Block %u first.\n",
-                ONENAND_PART_CODE_START, ONENAND_PART_CODE_START);
+        fprintf(stderr, "[-] %s header at Block %u is erased (all 0xFF); restore the raw partition first.\n",
+                label, start_block);
         return -1;
     }
 
@@ -3004,29 +3027,36 @@ static int flasher_flash_code_container(flasher_session_t *s, fls_file_t *fls,
     for (size_t i = 0; i < n_chunks; i++) {
         ptrs[i] = fls_get_image_data(fls, chunks[i], &lens[i]);
         if (!ptrs[i] || lens[i] == 0) {
-            fprintf(stderr, "[-] Chunk %zu in CODE container is empty\n", i + 1);
+            fprintf(stderr, "[-] Chunk %zu in %s container is empty\n", i + 1, label);
             return -1;
         }
         offs[i] = total;
         total = (total + lens[i] + align - 1) & ~(align - 1);
     }
 
-    uint32_t blocks_needed = (uint32_t)((total + ONENAND_BLOCK_SIZE - 1) / ONENAND_BLOCK_SIZE);
-    if (blocks_needed > ONENAND_PART_CODE_BLOCKS) {
-        fprintf(stderr, "[-] Error: CODE image (%zu bytes, %u blocks) exceeds partition capacity (%u blocks)\n",
-                total, blocks_needed, ONENAND_PART_CODE_BLOCKS);
+    /* If the live "header" equals the start of the payload, a previous
+     * block-linear write already overwrote it. Do not preserve garbage. */
+    if (n_chunks > 0 && lens[0] >= hdr_size && memcmp(hdr, ptrs[0], hdr_size) == 0) {
+        fprintf(stderr, "[-] %s header at Block %u is payload data (old layout bug); restore the raw partition first.\n",
+                label, start_block);
         return -1;
     }
 
-    printf("[*] CODE layout: %zu-byte header, %zu chunk(s), %zu bytes total (%u blocks: Blocks %u .. %u)\n",
-           hdr_size, n_chunks, total, blocks_needed,
-           ONENAND_PART_CODE_START, ONENAND_PART_CODE_START + blocks_needed - 1);
+    uint32_t blocks_needed = (uint32_t)((total + ONENAND_BLOCK_SIZE - 1) / ONENAND_BLOCK_SIZE);
+    if (blocks_needed > max_blocks) {
+        fprintf(stderr, "[-] Error: %s image (%zu bytes, %u blocks) exceeds partition capacity (%u blocks)\n",
+                label, total, blocks_needed, max_blocks);
+        return -1;
+    }
 
-    printf("[*] Erasing %u block(s) for CODE (Blocks %u .. %u)...\n",
-           blocks_needed, ONENAND_PART_CODE_START,
-           ONENAND_PART_CODE_START + blocks_needed - 1);
-    if (flasher_ofls_erase(s, ONENAND_PART_CODE_START, blocks_needed) != 0) {
-        fprintf(stderr, "[-] Failed to erase CODE blocks\n");
+    printf("[*] %s layout: %zu-byte header, %zu chunk(s), %zu bytes total (%u blocks: Blocks %u .. %u)\n",
+           label, hdr_size, n_chunks, total, blocks_needed,
+           start_block, start_block + blocks_needed - 1);
+
+    printf("[*] Erasing %u block(s) for %s (Blocks %u .. %u)...\n",
+           blocks_needed, label, start_block, start_block + blocks_needed - 1);
+    if (flasher_ofls_erase(s, start_block, blocks_needed) != 0) {
+        fprintf(stderr, "[-] Failed to erase %s blocks\n", label);
         return -1;
     }
 
@@ -3056,12 +3086,12 @@ static int flasher_flash_code_container(flasher_session_t *s, fls_file_t *fls,
             }
         }
 
-        uint32_t blk = ONENAND_PART_CODE_START + (pages_done / ONENAND_PAGES_PER_BLOCK);
+        uint32_t blk = start_block + (pages_done / ONENAND_PAGES_PER_BLOCK);
         uint32_t p   = pages_done % ONENAND_PAGES_PER_BLOCK;
 
         if (flasher_ofls_write_page(s, blk, p, page_buf, sizeof(page_buf)) != 0) {
-            fprintf(stderr, "\n[-] CODE write failed at Block %u, Page %u (page %u / %u)\n",
-                    blk, p, pages_done + 1, total_pages);
+            fprintf(stderr, "\n[-] %s write failed at Block %u, Page %u (page %u / %u)\n",
+                    label, blk, p, pages_done + 1, total_pages);
             return -1;
         }
 
@@ -3070,13 +3100,13 @@ static int flasher_flash_code_container(flasher_session_t *s, fls_file_t *fls,
         double elapsed = (now.tv_sec - start_time.tv_sec) + (now.tv_nsec - start_time.tv_nsec) / 1e9;
         double speed_kb = (elapsed > 0.05) ? (((size_t)(pages_done + 1) * 2) / elapsed) : 0.0;
         int pct = (int)(((pages_done + 1) * 100ULL) / total_pages);
-        printf("\r[*] [CODE] Progress: %3d%% (%u / %u pages, Block %u Page %u, %.1f KB/s)   ",
-               pct, pages_done + 1, total_pages, blk, p, speed_kb);
+        printf("\r[*] [%s] Progress: %3d%% (%u / %u pages, Block %u Page %u, %.1f KB/s)   ",
+               label, pct, pages_done + 1, total_pages, blk, p, speed_kb);
         fflush(stdout);
     }
 
-    printf("\n[+] CODE partition flashed successfully! (%u pages across %u blocks)\n",
-           total_pages, blocks_needed);
+    printf("\n[+] %s partition flashed successfully! (%u pages across %u blocks)\n",
+           label, total_pages, blocks_needed);
     return 0;
 }
 
@@ -3143,13 +3173,43 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
     printf("[*] Found %zu flashable image chunk(s) in %s (Targeting [%s] starting at Block %u)\n",
            n_chunks, fls_path, label, start_block);
 
-    /* CODE images (BSY.fls) have a preserved 0x1000-byte partition header and
-     * 0x1000-aligned payloads; the block-linear generic writer is wrong. */
-    if (start_block == ONENAND_PART_CODE_START &&
-        n_chunks > 0 && chunks[0]->tag == FLS_TAG_IMAGE_DATA) {
-        int rc = flasher_flash_code_container(s, fls, chunks, n_chunks);
-        fls_close(fls);
-        return rc;
+    /* A .dffs customization file is a file-level IDF@ container, NOT a raw IFS
+     * partition image. Raw-writing it would overwrite the XSR2/FAT layout. It
+     * has to be applied by a filesystem/DFFS writer, which openIFWD does not
+     * implement yet. */
+    if (start_block == ONENAND_PART_IFS_START && n_chunks > 0) {
+        size_t n = 0;
+        const uint8_t *p = fls_get_image_data(fls, chunks[0], &n);
+        if (p && n >= 16 && memcmp(p + 12, "IDF@", 4) == 0) {
+            fprintf(stderr, "[-] %s is a DFFS file container (IDF@), not a raw IFS image.\n", fls_path);
+            fprintf(stderr, "[-] Applying it requires an IFS/DFFS writer; raw-writing would corrupt IFS.\n");
+            fprintf(stderr, "[-] Refusing. Use the official tool for the customization step.\n");
+            fls_close(fls);
+            return -1;
+        }
+    }
+
+    /* CODE and CSC images have a preserved partition header and fixed payload
+     * offsets; the block-linear generic writer is wrong for both. */
+    if (n_chunks > 0 && chunks[0]->tag == FLS_TAG_IMAGE_DATA) {
+        int rc = -1;
+        if (start_block == ONENAND_PART_CODE_START) {
+            rc = flasher_flash_fixed_layout_container(s, fls, chunks, n_chunks,
+                                                      ONENAND_PART_CODE_START,
+                                                      ONENAND_PART_CODE_BLOCKS,
+                                                      0x1000, 0x1000, "CODE");
+        } else if (start_block == ONENAND_PART_CSC_START) {
+            rc = flasher_flash_fixed_layout_container(s, fls, chunks, n_chunks,
+                                                      ONENAND_PART_CSC_START,
+                                                      ONENAND_PART_CSC_BLOCKS,
+                                                      0x800, 0x800, "CSC");
+        } else {
+            rc = 1; /* not a fixed-layout partition */
+        }
+        if (rc != 1) {
+            fls_close(fls);
+            return rc;
+        }
     }
 
     uint32_t cur_block = start_block;
