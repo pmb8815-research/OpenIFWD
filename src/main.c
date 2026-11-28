@@ -115,7 +115,7 @@ static void print_usage(const char *prog) {
     printf("  flasher-write -p <port> -b <block> --page <page> -i <file> Write 2048-byte OneNAND page\n");
     printf("  flasher-test-ecc -p <port> [-b <block>] Verify OneNAND hardware ECC generation & dump spare\n");
     printf("  flasher-boot-flag -p <port> [--get] [--set <val>] Query or update firmware Boot Status Flag (Block 995)\n");
-    printf("  flasher-reset -p <port>           Reboot phone via Open Flasher agent\n\n");
+    printf("  flasher-reset -p <port>           Stop Open Flasher RAM agent (power-cycle the phone)\n\n");
     printf("Options:\n");
     printf("  -p, --port <device>     Serial port (/dev/ttyACM0, /dev/ttyUSB0, or 'usb')\n");
     printf("  --get                   Read current 32-bit Boot Status Flag from Block 995\n");

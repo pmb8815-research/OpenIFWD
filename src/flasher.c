@@ -2380,10 +2380,14 @@ int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *ou
 }
 
 int flasher_ofls_reset(flasher_session_t *s) {
-    printf("[*] Sending OFLS RESET to agent...\n");
+    /* OFLS_CMD_RESET only makes the RAM agent detach USB and stop; it does NOT
+     * reboot the phone. Do not claim otherwise. */
     ofls_resp_t resp;
-    ofls_send_cmd(s, OFLS_CMD_RESET, 0, 0, &resp, 1000);
-    printf("[+] Reset command sent. Phone rebooting...\n");
+    if (ofls_send_cmd(s, OFLS_CMD_RESET, 0, 0, &resp, 1000) == 0) {
+        printf("[*] RAM agent stopped. Power-cycle the phone to boot it.\n");
+    } else {
+        printf("[!] No reset ACK from RAM agent. Power-cycle the phone to boot it.\n");
+    }
     return 0;
 }
 
@@ -2952,6 +2956,130 @@ int flasher_flash_slb(flasher_session_t *s, const char *slb_path) {
     return 0;
 }
 
+/* CODE partition layout (Blocks 10..331), verified byte-for-byte against the
+ * working dump:
+ *
+ *   0x0000 .. 0x0FFF  partition header / FAT superblock (must be preserved)
+ *   0x1000 ..         Tag 12 payloads, each aligned to the next 0x1000 byte
+ *                     boundary
+ *
+ * BSY.fls carries two Tag 12 chunks (boot ~6.5 MB + system ~30 MB). The old
+ * generic writer put the first chunk at offset 0 (destroying the header) and
+ * the second at the next block boundary (0x640000) instead of 0x63B000. */
+static int flasher_flash_code_container(flasher_session_t *s, fls_file_t *fls,
+                                        const fls_chunk_info_t **chunks, size_t n_chunks) {
+    const size_t hdr_size = 0x1000;
+    const size_t align    = 0x1000;
+    uint8_t hdr[0x1000];
+    bool have_hdr = true;
+
+    for (uint32_t hp = 0; hp < (uint32_t)(hdr_size / ONENAND_PAGE_SIZE); hp++) {
+        int rc = flasher_ofls_read_page(s, ONENAND_PART_CODE_START, hp,
+                                        hdr + hp * ONENAND_PAGE_SIZE,
+                                        ONENAND_PAGE_SIZE);
+        if (rc != 0 && rc != 5) have_hdr = false;
+    }
+    if (!have_hdr) {
+        fprintf(stderr, "[-] Cannot read CODE header (Block %u, pages 0..1); refusing to erase it.\n",
+                ONENAND_PART_CODE_START);
+        return -1;
+    }
+    bool header_erased = true;
+    for (size_t i = 0; i < hdr_size; i++) {
+        if (hdr[i] != 0xFF) { header_erased = false; break; }
+    }
+    if (header_erased) {
+        fprintf(stderr, "[-] CODE header at Block %u is erased (all 0xFF); restore Block %u first.\n",
+                ONENAND_PART_CODE_START, ONENAND_PART_CODE_START);
+        return -1;
+    }
+
+    const uint8_t *ptrs[32];
+    size_t lens[32];
+    size_t offs[32];
+    size_t total = hdr_size;
+
+    if (n_chunks > 32) n_chunks = 32;
+
+    for (size_t i = 0; i < n_chunks; i++) {
+        ptrs[i] = fls_get_image_data(fls, chunks[i], &lens[i]);
+        if (!ptrs[i] || lens[i] == 0) {
+            fprintf(stderr, "[-] Chunk %zu in CODE container is empty\n", i + 1);
+            return -1;
+        }
+        offs[i] = total;
+        total = (total + lens[i] + align - 1) & ~(align - 1);
+    }
+
+    uint32_t blocks_needed = (uint32_t)((total + ONENAND_BLOCK_SIZE - 1) / ONENAND_BLOCK_SIZE);
+    if (blocks_needed > ONENAND_PART_CODE_BLOCKS) {
+        fprintf(stderr, "[-] Error: CODE image (%zu bytes, %u blocks) exceeds partition capacity (%u blocks)\n",
+                total, blocks_needed, ONENAND_PART_CODE_BLOCKS);
+        return -1;
+    }
+
+    printf("[*] CODE layout: %zu-byte header, %zu chunk(s), %zu bytes total (%u blocks: Blocks %u .. %u)\n",
+           hdr_size, n_chunks, total, blocks_needed,
+           ONENAND_PART_CODE_START, ONENAND_PART_CODE_START + blocks_needed - 1);
+
+    printf("[*] Erasing %u block(s) for CODE (Blocks %u .. %u)...\n",
+           blocks_needed, ONENAND_PART_CODE_START,
+           ONENAND_PART_CODE_START + blocks_needed - 1);
+    if (flasher_ofls_erase(s, ONENAND_PART_CODE_START, blocks_needed) != 0) {
+        fprintf(stderr, "[-] Failed to erase CODE blocks\n");
+        return -1;
+    }
+
+    uint32_t total_pages = (uint32_t)((total + ONENAND_PAGE_SIZE - 1) / ONENAND_PAGE_SIZE);
+    uint8_t page_buf[ONENAND_PAGE_SIZE];
+
+    struct timespec start_time;
+    clock_gettime(CLOCK_MONOTONIC, &start_time);
+
+    for (uint32_t pages_done = 0; pages_done < total_pages; pages_done++) {
+        size_t v = (size_t)pages_done * ONENAND_PAGE_SIZE;
+        memset(page_buf, 0xFF, sizeof(page_buf));
+
+        if (v < hdr_size) {
+            size_t n = hdr_size - v;
+            if (n > ONENAND_PAGE_SIZE) n = ONENAND_PAGE_SIZE;
+            memcpy(page_buf, hdr + v, n);
+        } else {
+            for (size_t i = 0; i < n_chunks; i++) {
+                if (v >= offs[i] && v < offs[i] + lens[i]) {
+                    size_t rel = v - offs[i];
+                    size_t n = lens[i] - rel;
+                    if (n > ONENAND_PAGE_SIZE) n = ONENAND_PAGE_SIZE;
+                    memcpy(page_buf, ptrs[i] + rel, n);
+                    break;
+                }
+            }
+        }
+
+        uint32_t blk = ONENAND_PART_CODE_START + (pages_done / ONENAND_PAGES_PER_BLOCK);
+        uint32_t p   = pages_done % ONENAND_PAGES_PER_BLOCK;
+
+        if (flasher_ofls_write_page(s, blk, p, page_buf, sizeof(page_buf)) != 0) {
+            fprintf(stderr, "\n[-] CODE write failed at Block %u, Page %u (page %u / %u)\n",
+                    blk, p, pages_done + 1, total_pages);
+            return -1;
+        }
+
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double elapsed = (now.tv_sec - start_time.tv_sec) + (now.tv_nsec - start_time.tv_nsec) / 1e9;
+        double speed_kb = (elapsed > 0.05) ? (((size_t)(pages_done + 1) * 2) / elapsed) : 0.0;
+        int pct = (int)(((pages_done + 1) * 100ULL) / total_pages);
+        printf("\r[*] [CODE] Progress: %3d%% (%u / %u pages, Block %u Page %u, %.1f KB/s)   ",
+               pct, pages_done + 1, total_pages, blk, p, speed_kb);
+        fflush(stdout);
+    }
+
+    printf("\n[+] CODE partition flashed successfully! (%u pages across %u blocks)\n",
+           total_pages, blocks_needed);
+    return 0;
+}
+
 int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
     if (!s || !fls_path || access(fls_path, R_OK) != 0) {
         fprintf(stderr, "[-] Cannot access FLS container: %s (%s)\n", fls_path ? fls_path : "<null>", strerror(errno));
@@ -3014,6 +3142,15 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
 
     printf("[*] Found %zu flashable image chunk(s) in %s (Targeting [%s] starting at Block %u)\n",
            n_chunks, fls_path, label, start_block);
+
+    /* CODE images (BSY.fls) have a preserved 0x1000-byte partition header and
+     * 0x1000-aligned payloads; the block-linear generic writer is wrong. */
+    if (start_block == ONENAND_PART_CODE_START &&
+        n_chunks > 0 && chunks[0]->tag == FLS_TAG_IMAGE_DATA) {
+        int rc = flasher_flash_code_container(s, fls, chunks, n_chunks);
+        fls_close(fls);
+        return rc;
+    }
 
     uint32_t cur_block = start_block;
     uint32_t total_written_blocks = 0;
@@ -3222,7 +3359,7 @@ int flasher_flash(flasher_session_t *s) {
         fprintf(stderr, "[!] Warning: Failed to reset Boot Status Flag in Block %u\n", ONENAND_BOOT_FLAG_BLOCK);
     }
 
-    printf("[*] Resetting and rebooting device...\n");
+    printf("[*] Stopping RAM agent (the phone will not reboot by itself; power-cycle it).\n");
     printf("================================================================================\n");
     flasher_ofls_reset(s);
 
