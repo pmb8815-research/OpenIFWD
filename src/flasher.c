@@ -2974,14 +2974,15 @@ int flasher_flash_slb(flasher_session_t *s, const char *slb_path) {
  *     two chunks (boot ~6.5 MB + system ~30 MB).
  *   CSC  (Blocks 332..339): 0x800-byte header, then the CDS payload at 0x800.
  *
- * The header is read from the live partition and preserved. */
+ * The header is read from the live partition. A valid header is preserved; an
+ * empty or foreign one is written back as 0xFF. */
 static int flasher_flash_layout_container(flasher_session_t *s, fls_file_t *fls,
                                                 const fls_chunk_info_t **chunks, size_t n_chunks,
                                                 uint32_t start_block, uint32_t max_blocks,
                                                 size_t hdr_size, size_t align,
                                                 const char *label) {
     uint8_t hdr[0x1000];
-    bool have_hdr = true;
+    bool header_read = true;
 
     if (hdr_size == 0 || hdr_size > sizeof(hdr) ||
         (hdr_size % ONENAND_PAGE_SIZE) != 0 || align == 0) {
@@ -2993,20 +2994,10 @@ static int flasher_flash_layout_container(flasher_session_t *s, fls_file_t *fls,
         int rc = flasher_ofls_read_page(s, start_block, hp,
                                         hdr + hp * ONENAND_PAGE_SIZE,
                                         ONENAND_PAGE_SIZE);
-        if (rc != 0 && rc != 5) have_hdr = false;
+        if (rc != 0 && rc != 5) header_read = false;
     }
-    if (!have_hdr) {
-        fprintf(stderr, "[-] Cannot read %s header (Block %u); refusing to erase it.\n",
-                label, start_block);
-        return -1;
-    }
-    bool header_erased = true;
-    for (size_t i = 0; i < hdr_size; i++) {
-        if (hdr[i] != 0xFF) { header_erased = false; break; }
-    }
-    if (header_erased) {
-        fprintf(stderr, "[-] %s header at Block %u is erased (all 0xFF); restore the raw partition first.\n",
-                label, start_block);
+    if (!header_read) {
+        fprintf(stderr, "[-] Cannot read %s header (Block %u).\n", label, start_block);
         return -1;
     }
 
@@ -3027,12 +3018,23 @@ static int flasher_flash_layout_container(flasher_session_t *s, fls_file_t *fls,
         total = (total + lens[i] + align - 1) & ~(align - 1);
     }
 
-    /* If the live "header" equals the start of the payload, the header area
-     * holds payload data and cannot be preserved. */
-    if (n_chunks > 0 && lens[0] >= hdr_size && memcmp(hdr, ptrs[0], hdr_size) == 0) {
-        fprintf(stderr, "[-] %s header at Block %u contains payload data; restore the raw partition first.\n",
-                label, start_block);
-        return -1;
+    /* Preserve a valid header; an erased or foreign one is written back as 0xFF
+     * and does not block a stock-firmware restore. */
+    bool keep_hdr = true;
+    bool header_erased = true;
+    for (size_t i = 0; i < hdr_size; i++) {
+        if (hdr[i] != 0xFF) { header_erased = false; break; }
+    }
+    if (header_erased) {
+        keep_hdr = false;
+    } else if (n_chunks > 0 && lens[0] >= hdr_size &&
+               memcmp(hdr, ptrs[0], hdr_size) == 0) {
+        keep_hdr = false;
+    }
+    if (!keep_hdr) {
+        printf("[*] %s header at Block %u is empty or foreign; writing 0xFF in the header area.\n",
+               label, start_block);
+        memset(hdr, 0xFF, hdr_size);
     }
 
     uint32_t blocks_needed = (uint32_t)((total + ONENAND_BLOCK_SIZE - 1) / ONENAND_BLOCK_SIZE);
