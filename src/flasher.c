@@ -1515,8 +1515,9 @@ int flasher_dump_otp(flasher_session_t *s, uint32_t page_start, uint32_t page_co
             return -1;
         }
 
-        printf("\r[*] OTP Progress: %3u%% (Page %2u/63, %u/%u blank)   ",
-               (unsigned)(((p + 1) * 100U) / page_count), page, all_ff_pages, page_count);
+        printf("\r[*] OTP Progress: %3u%% (Page %2u/%2u, %u/%u blank)   ",
+               (unsigned)(((p + 1) * 100U) / page_count), page,
+               page_start + page_count - 1, all_ff_pages, page_count);
         fflush(stdout);
     }
 
