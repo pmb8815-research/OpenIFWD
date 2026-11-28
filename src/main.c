@@ -427,7 +427,8 @@ int main(int argc, char **argv) {
         bool has_explicit_targets = (cfg.fls_path != NULL || cfg.slb_path != NULL ||
                                      cfg.bsy_path != NULL || cfg.code_path != NULL ||
                                      cfg.csc_path != NULL || cfg.cds_path != NULL ||
-                                     cfg.dffs_path != NULL || cfg.flash_psi ||
+                                     cfg.dffs_path != NULL || cfg.psi_path != NULL ||
+                                     cfg.flash_psi ||
                                      cfg.flash_psi_path != NULL);
 
         if (!cfg.no_auto && (!has_explicit_targets || cfg.force_auto)) {

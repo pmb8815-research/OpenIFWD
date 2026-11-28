@@ -2468,6 +2468,37 @@ int flasher_set_boot_flag(flasher_session_t *s, uint32_t flag_val) {
     return 0;
 }
 
+/* A BSR/PSI payload carries the silicon Boot ROM magic "liHU" at offset +4.
+ * Such an image belongs ONLY in Block 0. Writing it into CODE/CSC/IFS destroys
+ * the first block of that partition (observed: PSI written to CODE Block 10). */
+static bool payload_has_bsr_magic(const uint8_t *data, size_t len) {
+    return data != NULL && len >= 8 && memcmp(data + 4, "liHU", 4) == 0;
+}
+
+/* Detect a PSI/BSR .fls container before treating it as a partition image.
+ * Vendor PSI containers are named "*_psi.fls" and their IMAGE_DATA body starts
+ * with a BSR header. This must never be routed to the CODE partition. */
+static bool fls_is_psi_container(fls_file_t *fls, const char *path) {
+    if (path && (strstr(path, "psi") || strstr(path, "PSI"))) {
+        return true;
+    }
+    if (!fls) return false;
+
+    const fls_chunk_info_t *c = fls_find_chunk(fls, FLS_TAG_IMAGE_DATA);
+    if (c) {
+        size_t n = 0;
+        const uint8_t *data = fls_get_image_data(fls, c, &n);
+        /* A Block-0-sized image carrying the BSR magic.
+         * BSY.fls also starts with a BSR chunk, but it is multi-megabyte, so the
+         * size check keeps it out of this path. Do NOT probe Tag 18 here: the
+         * NVM/RPSI chunk in every container also begins with a BSR-like header. */
+        if (n > 0 && n <= ONENAND_BLOCK_SIZE && payload_has_bsr_magic(data, n)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int flasher_flash_binary_to_partition(flasher_session_t *s, const char *bin_path, uint32_t start_block, uint32_t max_blocks, const char *label) {
     if (!s || !bin_path || access(bin_path, R_OK) != 0) {
         fprintf(stderr, "[-] Cannot access %s file: %s (%s)\n", label, bin_path ? bin_path : "<null>", strerror(errno));
@@ -2486,6 +2517,20 @@ int flasher_flash_binary_to_partition(flasher_session_t *s, const char *bin_path
 
     if (file_sz <= 0) {
         fprintf(stderr, "[-] %s file %s is empty\n", label, bin_path);
+        fclose(f);
+        return -1;
+    }
+
+    /* Refuse to program a Block-0-sized BSR/PSI image into a data partition. */
+    uint8_t probe[8];
+    size_t probe_n = fread(probe, 1, sizeof(probe), f);
+    rewind(f);
+    if (start_block != ONENAND_PART_BSR_START && payload_has_bsr_magic(probe, probe_n) &&
+        file_sz <= (long)ONENAND_BLOCK_SIZE) {
+        fprintf(stderr, "[-] ERROR: %s starts with a BSR/PSI header ('liHU' at +4).\n", bin_path);
+        fprintf(stderr, "[-] Refusing to write it into partition [%s] at Block %u (would corrupt it).\n",
+                label, start_block);
+        fprintf(stderr, "[-] Use --flash-psi / --psi to program this image into Block 0.\n");
         fclose(f);
         return -1;
     }
@@ -2656,7 +2701,13 @@ int flasher_flash_psi(flasher_session_t *s, const char *psi_path) {
         return -1;
     }
 
-    /* 2. Program pages in Block 0 with 0xFF padding */
+    /* 2. Program pages in Block 0 with 0xFF padding.
+       CRITICAL: The BSR header lives at offset 0x0000 (512 bytes), and the
+       PSI code payload starts at offset 0x0200 within Block 0.  openIFWD
+       previously wrote the PSI payload at offset 0x0000 (overwriting the
+       BSR) and used the Block-0 BSR as a template — this is the bug that
+       bricked the phone.  We now write the BSR at 0x0000 and the PSI
+       payload at 0x0200, exactly as the stock firmware does. */
     uint8_t page_buf[ONENAND_PAGE_SIZE];
     struct timespec start_time;
     clock_gettime(CLOCK_MONOTONIC, &start_time);
@@ -2672,13 +2723,12 @@ int flasher_flash_psi(flasher_session_t *s, const char *psi_path) {
                 memcpy(page_buf, payload + offset, copy_sz);
             }
         } else {
-            /* Factory EBL FUN_60018d9c alignment */
+            /* Page 0 = BSR header (first 512 bytes of payload).
+               Pages 1..N = PSI code (payload + 512 onward). */
             if (p == 0) {
-                /* Page 0: First 512 bytes are BSR Header; remaining 1536 bytes remain 0xFF */
                 size_t copy_sz = payload_len < 512 ? payload_len : 512;
                 memcpy(page_buf, payload, copy_sz);
             } else {
-                /* Pages 1..N: Code payload begins at payload + 0x200 (512) */
                 size_t offset = 512 + (size_t)(p - 1) * ONENAND_PAGE_SIZE;
                 if (offset < payload_len) {
                     size_t copy_sz = payload_len - offset;
@@ -2806,19 +2856,40 @@ int flasher_flash_slb(flasher_session_t *s, const char *slb_path) {
         return -1;
     }
 
-    /* 1. Calculate blocks needed: ceil(payload_len / ONENAND_BLOCK_SIZE) */
-    uint32_t blocks_needed = (uint32_t)((payload_len + ONENAND_BLOCK_SIZE - 1) / ONENAND_BLOCK_SIZE);
+    /* SLB partition layout (verified against the working dump):
+     *   offset 0x0000..0x0FFF : partition header / metadata (must be preserved)
+     *   offset 0x1000..       : SLB code body from Tag 12
+     * Writing the body at offset 0 instead of 0x1000 destroys the header and
+     * leaves the phone dead (SLB no longer starts). */
+    const size_t slb_hdr_size = 0x1000;
+    uint8_t slb_hdr[0x1000];
+    bool have_hdr = true;
+    for (uint32_t hp = 0; hp < (uint32_t)(slb_hdr_size / ONENAND_PAGE_SIZE); hp++) {
+        if (flasher_ofls_read_page(s, ONENAND_PART_EBL_START, hp,
+                                   slb_hdr + hp * ONENAND_PAGE_SIZE,
+                                   ONENAND_PAGE_SIZE) != 0) {
+            have_hdr = false;
+        }
+    }
+    if (!have_hdr) {
+        fprintf(stderr, "[!] Warning: failed to read SLB header (Block 2, pages 0..1); writing blank header.\n");
+        memset(slb_hdr, 0xFF, sizeof(slb_hdr));
+    }
+
+    /* 1. Calculate blocks needed: ceil((header + payload) / ONENAND_BLOCK_SIZE) */
+    size_t total_bytes = slb_hdr_size + payload_len;
+    uint32_t blocks_needed = (uint32_t)((total_bytes + ONENAND_BLOCK_SIZE - 1) / ONENAND_BLOCK_SIZE);
     uint32_t start_block = ONENAND_PART_EBL_START; /* Block 2 */
 
     if (blocks_needed > ONENAND_PART_EBL_BLOCKS) {
         fprintf(stderr, "[-] Error: SLB size (%zu bytes, %u blocks) exceeds partition capacity (%u blocks)\n",
-                payload_len, blocks_needed, ONENAND_PART_EBL_BLOCKS);
+                total_bytes, blocks_needed, ONENAND_PART_EBL_BLOCKS);
         fls_close(fls);
         return -1;
     }
 
-    printf("[*] SLB Payload: %zu bytes (%u blocks needed: Blocks %u .. %u)\n",
-           payload_len, blocks_needed, start_block, start_block + blocks_needed - 1);
+    printf("[*] SLB Payload: %zu bytes, header: %zu bytes (%u blocks needed: Blocks %u .. %u)\n",
+           payload_len, slb_hdr_size, blocks_needed, start_block, start_block + blocks_needed - 1);
 
     /* 2. Erase target blocks (for SLB: Blocks 2, 3, 4) */
     printf("[*] Erasing %u block(s) for SLB (Blocks %u .. %u)...\n",
@@ -2830,8 +2901,8 @@ int flasher_flash_slb(flasher_session_t *s, const char *slb_path) {
         return -1;
     }
 
-    /* 3. Program pages with block increment every 64 pages (128 KB) */
-    uint32_t total_pages = (uint32_t)((payload_len + ONENAND_PAGE_SIZE - 1) / ONENAND_PAGE_SIZE);
+    /* 3. Program pages: preserved header, then the SLB body at 0x1000 */
+    uint32_t total_pages = (uint32_t)((total_bytes + ONENAND_PAGE_SIZE - 1) / ONENAND_PAGE_SIZE);
     uint8_t page_buf[ONENAND_PAGE_SIZE];
 
     struct timespec start_time;
@@ -2844,9 +2915,18 @@ int flasher_flash_slb(flasher_session_t *s, const char *slb_path) {
         size_t offset = (size_t)pages_done * ONENAND_PAGE_SIZE;
         memset(page_buf, 0xFF, sizeof(page_buf));
 
-        size_t copy_sz = payload_len - offset;
-        if (copy_sz > ONENAND_PAGE_SIZE) copy_sz = ONENAND_PAGE_SIZE;
-        memcpy(page_buf, payload + offset, copy_sz);
+        if (offset < slb_hdr_size) {
+            size_t copy_sz = slb_hdr_size - offset;
+            if (copy_sz > ONENAND_PAGE_SIZE) copy_sz = ONENAND_PAGE_SIZE;
+            memcpy(page_buf, slb_hdr + offset, copy_sz);
+        } else {
+            size_t poff = offset - slb_hdr_size;
+            if (poff < payload_len) {
+                size_t copy_sz = payload_len - poff;
+                if (copy_sz > ONENAND_PAGE_SIZE) copy_sz = ONENAND_PAGE_SIZE;
+                memcpy(page_buf, payload + poff, copy_sz);
+            }
+        }
 
         if (flasher_ofls_write_page(s, blk, page, page_buf, sizeof(page_buf)) != 0) {
             fprintf(stderr, "\n[-] SLB write failed at Block %u, Page %u (page %u / %u)\n",
@@ -2888,6 +2968,16 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
     if (!fls) {
         fprintf(stderr, "[*] Note: %s is not an FLS container; attempting direct raw partition flash to CODE\n", fls_path);
         return flasher_flash_binary_to_partition(s, fls_path, ONENAND_PART_CODE_START, ONENAND_PART_CODE_BLOCKS, "CODE");
+    }
+
+    /* Safety: a PSI/BSR container is NOT a CODE/CSC/IFS partition image.
+     * Writing it to Block 10 (CODE) corrupts the partition filesystem header
+     * and bricks boot. Route it to the dedicated Block 0 PSI writer instead. */
+    if (fls_is_psi_container(fls, fls_path)) {
+        fls_close(fls);
+        printf("[!] %s is a PSI/BSR container, not a partition image.\n", fls_path);
+        printf("[*] Routing it to Block 0 (BSR) instead of the CODE partition.\n");
+        return flasher_flash_psi(s, fls_path);
     }
 
     /* Determine partition mapping based on file name or TOC */
@@ -3001,6 +3091,10 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
     return 0;
 }
 
+static bool same_flash_arg(const char *a, const char *b) {
+    return a != NULL && b != NULL && strcmp(a, b) == 0;
+}
+
 int flasher_flash(flasher_session_t *s) {
     if (!s) return -1;
 
@@ -3077,7 +3171,8 @@ int flasher_flash(flasher_session_t *s) {
     }
 
     /* E. Unified or Section FLS container (--fls) */
-    if (s->config.fls_path && (!s->config.slb_path || strcmp(s->config.fls_path, s->config.slb_path) != 0)) {
+    if (s->config.fls_path && !same_flash_arg(s->config.fls_path, s->config.slb_path) &&
+        !same_flash_arg(s->config.fls_path, s->config.psi_path)) {
         if (flasher_flash_fls_container(s, s->config.fls_path) != 0) {
             return -1;
         }
@@ -3085,7 +3180,8 @@ int flasher_flash(flasher_session_t *s) {
     }
 
     /* F. BSY section FLS (--bsy) */
-    if (s->config.bsy_path && (!s->config.fls_path || strcmp(s->config.bsy_path, s->config.fls_path) != 0)) {
+    if (s->config.bsy_path && !same_flash_arg(s->config.bsy_path, s->config.fls_path) &&
+        !same_flash_arg(s->config.bsy_path, s->config.psi_path)) {
         if (flasher_flash_fls_container(s, s->config.bsy_path) != 0) {
             return -1;
         }
@@ -3093,7 +3189,8 @@ int flasher_flash(flasher_session_t *s) {
     }
 
     /* G. CDS section FLS (--cds) */
-    if (s->config.cds_path && (!s->config.fls_path || strcmp(s->config.cds_path, s->config.fls_path) != 0)) {
+    if (s->config.cds_path && !same_flash_arg(s->config.cds_path, s->config.fls_path) &&
+        !same_flash_arg(s->config.cds_path, s->config.psi_path)) {
         if (flasher_flash_fls_container(s, s->config.cds_path) != 0) {
             return -1;
         }
@@ -3101,7 +3198,9 @@ int flasher_flash(flasher_session_t *s) {
     }
 
     /* H. DFFS / CSC section (--dffs) */
-    if (!s->config.skip_csc && s->config.dffs_path && (!s->config.fls_path || strcmp(s->config.dffs_path, s->config.fls_path) != 0)) {
+    if (!s->config.skip_csc && s->config.dffs_path &&
+        !same_flash_arg(s->config.dffs_path, s->config.fls_path) &&
+        !same_flash_arg(s->config.dffs_path, s->config.psi_path)) {
         if (flasher_flash_fls_container(s, s->config.dffs_path) != 0) {
             return -1;
         }
