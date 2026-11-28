@@ -50,8 +50,8 @@ Block size: 131,072 bytes (128 KB = 64 pages of 2048 bytes). Total: 1024 blocks.
 | 10..331 | `0x00140000` | 40.25 MiB | CODE / BSY (system OS image) |
 | 332..339 | `0x02980000` | 1 MB | CDS / CSC (customer data specifications and region) |
 | 340..977 | `0x02A80000` | 79.75 MiB | IFS / DFFS (user filesystem partition) |
-| 978..985 | `0x07A40000` | 1 MB | `DYN_EEP` (NVRAM: RF calibrations, IMEI 1/2) |
-| 986..997 | `0x07B40000` | 1.5 MB | `STATIC_EEP` (factory calibrations, product code, IMEI) |
+| 978..985 | `0x07A40000` | 1 MB | `DYN_EEP` (NVRAM: RF calibrations; no IMEI) |
+| 986..997 | `0x07B40000` | 1.5 MB | `STATIC_EEP` (factory calibrations, product code; no IMEI) |
 | 998..1023 | `0x07CC0000` | 3.25 MB | XSR wear-levelling pool, partition tables and metadata |
 
 > **NVRAM protection:** the guard is software-side (host + agent), not a hardware

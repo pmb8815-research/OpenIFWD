@@ -53,7 +53,7 @@ typedef struct {
 #define ONENAND_PAGES_PER_BLOCK      64U
 #define ONENAND_BLOCK_SIZE           (ONENAND_PAGE_SIZE * ONENAND_PAGES_PER_BLOCK) /* 128 KB */
 
-/* NVRAM / EEPROM Protected Range: Blocks 978..985 (DYN_EEP: RF calibrations & IMEI, 1 MB) */
+/* NVRAM / EEPROM Protected Range: Blocks 978..985 (DYN_EEP: RF calibrations, 1 MB) */
 #define NVRAM_BLOCK_START            978U
 #define NVRAM_BLOCK_END              985U
 #define NVRAM_BLOCK_COUNT            8U

@@ -544,7 +544,7 @@ static void on_btn_backup_nvram_clicked(GtkButton *btn, gpointer user_data) {
     (void)user_data;
     if (g_app.is_running) return;
 
-    GtkWidget *dialog = gtk_file_chooser_dialog_new("Save NVRAM Backup (IMEI & RF Calibration)",
+    GtkWidget *dialog = gtk_file_chooser_dialog_new("Save NVRAM Backup (RF Calibration)",
                                                     GTK_WINDOW(g_app.window),
                                                     GTK_FILE_CHOOSER_ACTION_SAVE,
                                                     "_Cancel", GTK_RESPONSE_CANCEL,

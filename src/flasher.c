@@ -778,7 +778,7 @@ int flasher_open_erase_block(flasher_session_t *s, uint32_t block) {
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
         if (!s || !s->config.force_dangerous_erase) {
             fprintf(stderr, "[-] ERROR: Block %u is in protected calibration/metadata area (978..1023)!\n", block);
-            fprintf(stderr, "[-] Operation aborted to prevent permanent loss of RF calibration & IMEI.\n");
+            fprintf(stderr, "[-] Operation aborted to prevent permanent loss of RF calibration/NVRAM data.\n");
             return -EPERM;
         }
     }
@@ -793,7 +793,7 @@ int flasher_open_write_page(flasher_session_t *s, uint32_t block, uint16_t page,
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
         if (!s || !s->config.force_dangerous_erase) {
             fprintf(stderr, "[-] ERROR: Block %u is in protected calibration/metadata area (978..1023)!\n", block);
-            fprintf(stderr, "[-] Operation aborted to prevent permanent loss of RF calibration & IMEI.\n");
+            fprintf(stderr, "[-] Operation aborted to prevent permanent loss of RF calibration/NVRAM data.\n");
             return -EPERM;
         }
     }
@@ -2126,7 +2126,7 @@ int flasher_ofls_erase(flasher_session_t *s, uint32_t block, uint32_t count) {
         if (!s || !s->config.force_dangerous_erase) {
             fprintf(stderr, "[-] ERROR: Block range %u..%u targets protected calibration/metadata area (978..1023)!\n",
                     block, block + count - 1);
-            fprintf(stderr, "[-] Operation aborted to prevent permanent loss of RF calibration & IMEI.\n");
+            fprintf(stderr, "[-] Operation aborted to prevent permanent loss of RF calibration/NVRAM data.\n");
             return -EPERM;
         }
     }
@@ -2175,7 +2175,7 @@ int flasher_ofls_write_page(flasher_session_t *s, uint32_t block, uint32_t page,
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
         if (!s || !s->config.force_dangerous_erase) {
             fprintf(stderr, "[-] ERROR: Block %u is in protected calibration/metadata area (978..1023)!\n", block);
-            fprintf(stderr, "[-] Operation aborted to prevent permanent loss of RF calibration & IMEI.\n");
+            fprintf(stderr, "[-] Operation aborted to prevent permanent loss of RF calibration/NVRAM data.\n");
             return -EPERM;
         }
     }
