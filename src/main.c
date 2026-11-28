@@ -154,7 +154,7 @@ static void print_usage(const char *prog) {
     printf("  --slb <file.fls>        Second Level Bootloader (_slb.fls, Block 2..9)\n");
     printf("  --bsy <file.fls>        Baseband system code (_BSY.fls)\n");
     printf("  --cds <file.fls>        Customer Data System (_CDS.fls)\n");
-    printf("  --dffs <file.dffs>      Data Flash File System (.dffs)\n");
+    printf("  --dffs <file.dffs>      Data Flash File System (.dffs; file container, not raw IFS)\n");
     printf("  --skip-csc              Skip CSC/DFFS flash (boot target OS directly)\n");
     printf("  --no-auto               Disable automatic detection of companion firmware files\n");
     printf("  --force-auto            Force auto-detection even when specific target files are provided\n");
