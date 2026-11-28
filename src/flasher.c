@@ -2722,12 +2722,9 @@ int flasher_flash_psi(flasher_session_t *s, const char *psi_path) {
     }
 
     /* 2. Program pages in Block 0 with 0xFF padding.
-       CRITICAL: The BSR header lives at offset 0x0000 (512 bytes), and the
-       PSI code payload starts at offset 0x0200 within Block 0.  openIFWD
-       previously wrote the PSI payload at offset 0x0000 (overwriting the
-       BSR) and used the Block-0 BSR as a template — this is the bug that
-       bricked the phone.  We now write the BSR at 0x0000 and the PSI
-       payload at 0x0200, exactly as the stock firmware does. */
+       The BSR header lives at offset 0x0000 (512 bytes), and the PSI code
+       payload starts at offset 0x0200 within Block 0. Write the BSR at 0x0000
+       and the PSI payload at 0x0200, exactly as the stock firmware does. */
     uint8_t page_buf[ONENAND_PAGE_SIZE];
     struct timespec start_time;
     clock_gettime(CLOCK_MONOTONIC, &start_time);
@@ -2878,9 +2875,7 @@ int flasher_flash_slb(flasher_session_t *s, const char *slb_path) {
 
     /* SLB partition layout (verified against the working dump):
      *   offset 0x0000..0x0FFF : partition header / metadata (must be preserved)
-     *   offset 0x1000..       : SLB code body from Tag 12
-     * Writing the body at offset 0 instead of 0x1000 destroys the header and
-     * leaves the phone dead (SLB no longer starts). */
+     *   offset 0x1000..       : SLB code body from Tag 12 */
     const size_t slb_hdr_size = 0x1000;
     uint8_t slb_hdr[0x1000];
     bool have_hdr = true;
@@ -2972,17 +2967,15 @@ int flasher_flash_slb(flasher_session_t *s, const char *slb_path) {
     return 0;
 }
 
-/* Fixed-layout partition writer, verified byte-for-byte against the working
- * dump:
+/* Partition writer for layouts with a header and aligned payloads:
  *
  *   CODE (Blocks 10..331): 0x1000-byte header, then Tag 12 payloads starting
  *     at 0x1000, each aligned to the next 0x1000 boundary. BSY.fls carries
  *     two chunks (boot ~6.5 MB + system ~30 MB).
  *   CSC  (Blocks 332..339): 0x800-byte header, then the CDS payload at 0x800.
  *
- * The header is read from the live partition and preserved. Writing payloads
- * at offset 0 (the old generic writer) destroys it. */
-static int flasher_flash_fixed_layout_container(flasher_session_t *s, fls_file_t *fls,
+ * The header is read from the live partition and preserved. */
+static int flasher_flash_layout_container(flasher_session_t *s, fls_file_t *fls,
                                                 const fls_chunk_info_t **chunks, size_t n_chunks,
                                                 uint32_t start_block, uint32_t max_blocks,
                                                 size_t hdr_size, size_t align,
@@ -3034,10 +3027,10 @@ static int flasher_flash_fixed_layout_container(flasher_session_t *s, fls_file_t
         total = (total + lens[i] + align - 1) & ~(align - 1);
     }
 
-    /* If the live "header" equals the start of the payload, a previous
-     * block-linear write already overwrote it. Do not preserve garbage. */
+    /* If the live "header" equals the start of the payload, the header area
+     * holds payload data and cannot be preserved. */
     if (n_chunks > 0 && lens[0] >= hdr_size && memcmp(hdr, ptrs[0], hdr_size) == 0) {
-        fprintf(stderr, "[-] %s header at Block %u is payload data (old layout bug); restore the raw partition first.\n",
+        fprintf(stderr, "[-] %s header at Block %u contains payload data; restore the raw partition first.\n",
                 label, start_block);
         return -1;
     }
@@ -3213,22 +3206,22 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
         }
     }
 
-    /* CODE and CSC images have a preserved partition header and fixed payload
-     * offsets; the block-linear generic writer is wrong for both. */
+    /* CODE and CSC images have a preserved partition header and aligned
+     * payload offsets; the block-linear generic writer is wrong for both. */
     if (n_chunks > 0 && chunks[0]->tag == FLS_TAG_IMAGE_DATA) {
         int rc = -1;
         if (start_block == ONENAND_PART_CODE_START) {
-            rc = flasher_flash_fixed_layout_container(s, fls, chunks, n_chunks,
-                                                      ONENAND_PART_CODE_START,
-                                                      ONENAND_PART_CODE_BLOCKS,
-                                                      0x1000, 0x1000, "CODE");
+            rc = flasher_flash_layout_container(s, fls, chunks, n_chunks,
+                                                ONENAND_PART_CODE_START,
+                                                ONENAND_PART_CODE_BLOCKS,
+                                                0x1000, 0x1000, "CODE");
         } else if (start_block == ONENAND_PART_CSC_START) {
-            rc = flasher_flash_fixed_layout_container(s, fls, chunks, n_chunks,
-                                                      ONENAND_PART_CSC_START,
-                                                      ONENAND_PART_CSC_BLOCKS,
-                                                      0x800, 0x800, "CSC");
+            rc = flasher_flash_layout_container(s, fls, chunks, n_chunks,
+                                                ONENAND_PART_CSC_START,
+                                                ONENAND_PART_CSC_BLOCKS,
+                                                0x800, 0x800, "CSC");
         } else {
-            rc = 1; /* not a fixed-layout partition */
+            rc = 1; /* not a header-first partition */
         }
         if (rc != 1) {
             fls_close(fls);
