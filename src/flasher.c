@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE
 
 #include "flasher.h"
+#include "dffs.h"
 #include "romdumper_embedded.h"
 #include "ram_dumper_embedded.h"
 #include "sha256.h"
@@ -2218,6 +2219,54 @@ int flasher_ofls_write_page(flasher_session_t *s, uint32_t block, uint32_t page,
     return -3;
 }
 
+static int flasher_ofls_write_page_raw(flasher_session_t *s, uint32_t block, uint32_t page,
+                                       const uint8_t *main_2048, const uint8_t *spare_64) {
+    if (!main_2048 || !spare_64) return -1;
+
+    if (ONENAND_IS_PROTECTED_BLOCK(block)) {
+        fprintf(stderr, "[-] Safety Guard: Block %u is in protected NVRAM calibration area!\n", block);
+        return -EPERM;
+    }
+
+    if (flasher_start_open_flasher(s) != 0) return -1;
+
+    uint8_t raw_buf[ONENAND_RAW_PAGE_SIZE];
+    memcpy(raw_buf, main_2048, ONENAND_PAGE_SIZE);
+    memcpy(raw_buf + ONENAND_PAGE_SIZE, spare_64, ONENAND_SPARE_SIZE);
+    uint32_t expected_crc = ofls_crc32(raw_buf, ONENAND_RAW_PAGE_SIZE);
+
+    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_PAGE_WRITE_RAW, block, page};
+    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
+        fprintf(stderr, "[-] Failed to write OFLS Page Write Raw command\n");
+        return -1;
+    }
+
+    if (transport_write(s->transport, raw_buf, ONENAND_RAW_PAGE_SIZE) != ONENAND_RAW_PAGE_SIZE) {
+        fprintf(stderr, "[-] Failed to stream 2112-byte raw page data\n");
+        return -1;
+    }
+
+    ofls_resp_t resp;
+    int r = transport_read(s->transport, &resp, sizeof(resp), 5000);
+    if (r != (int)sizeof(resp) || resp.magic != MAGIC_OFLS_RESP) {
+        fprintf(stderr, "[-] Failed reading OFLS Page Write Raw response\n");
+        return -2;
+    }
+
+    if (resp.status == IFWD_ERR_NVRAM_PROTECTED) {
+        fprintf(stderr, "[-] Agent rejected raw write: Block %u is protected!\n", block);
+        return -EPERM;
+    }
+
+    if (resp.status == 0 && resp.crc32 == expected_crc) {
+        return 0;
+    }
+
+    fprintf(stderr, "[-] OFLS Page Write Raw failed (blk=%u pg=%u): status=0x%08X, CRC=0x%08X (exp 0x%08X)\n",
+            block, page, resp.status, resp.crc32, expected_crc);
+    return -3;
+}
+
 int flasher_ofls_read_page(flasher_session_t *s, uint32_t block, uint32_t page, uint8_t *out_data, size_t len) {
     if (!out_data || len == 0) return -1;
 
@@ -3204,6 +3253,307 @@ static void flasher_partition_for_path(const char *path, uint32_t *start_block,
     }
 }
 
+typedef struct {
+    bool is_good;
+    bool has_xsr2;
+    bool valid_stl;
+    uint32_t lbn;
+    uint32_t gen;
+    uint32_t erase_cnt;
+    uint32_t active;
+} ifs_blk_info_t;
+
+typedef struct {
+    uint32_t lbn;
+    uint32_t gen;
+    uint32_t phys_blk;
+} ifs_active_rec_t;
+
+static int cmp_ifs_active(const void *a, const void *b) {
+    const ifs_active_rec_t *ra = (const ifs_active_rec_t *)a;
+    const ifs_active_rec_t *rb = (const ifs_active_rec_t *)b;
+    if (ra->lbn != rb->lbn) return (ra->lbn < rb->lbn) ? -1 : 1;
+    if (ra->gen != rb->gen) return (ra->gen < rb->gen) ? -1 : 1;
+    return (ra->phys_blk < rb->phys_blk) ? -1 : (ra->phys_blk > rb->phys_blk);
+}
+
+static inline uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int flasher_flash_dffs_idf(flasher_session_t *s, const char *fls_path,
+                                  const uint8_t *idf, size_t idf_len) {
+    if (flasher_start_open_flasher(s) != 0) return -1;
+
+    printf("\n================================================================================\n");
+    printf("[*] Flashing DFFS (IDF@) to IFS (Blocks %u..%u): %s\n",
+           IFS_PART_START_BLOCK, IFS_PART_START_BLOCK + IFS_PART_BLOCK_COUNT - 1, fls_path);
+    printf("================================================================================\n");
+
+    uint8_t *img = calloc(1, IFS_FAT16_IMAGE_SIZE);
+    uint8_t *orig_img = calloc(1, IFS_FAT16_IMAGE_SIZE);
+    if (!img || !orig_img) {
+        fprintf(stderr, "[-] Out of memory allocating 73 MiB IFS FAT16 buffers\n");
+        free(img);
+        free(orig_img);
+        return -1;
+    }
+
+    ifs_blk_info_t info[IFS_PART_BLOCK_COUNT];
+    ifs_active_rec_t active[IFS_PART_BLOCK_COUNT];
+    size_t n_active = 0;
+
+    printf("[*] Scanning live IFS blocks (%u..%u) for XSR2/bad blocks...\n",
+           IFS_PART_START_BLOCK, IFS_PART_START_BLOCK + IFS_PART_BLOCK_COUNT - 1);
+
+    for (uint32_t i = 0; i < IFS_PART_BLOCK_COUNT; i++) {
+        uint32_t phys = IFS_PART_START_BLOCK + i;
+        uint8_t main0[ONENAND_PAGE_SIZE];
+        uint8_t spare0[ONENAND_SPARE_SIZE];
+        uint32_t st = 0;
+        memset(&info[i], 0, sizeof(info[i]));
+
+        if (flasher_ofls_read_page_raw_ex(s, phys, 0, main0, spare0, &st, NULL) != 0) {
+            continue;
+        }
+        if (spare0[0] != 0xFF || spare0[1] != 0xFF) {
+            printf("[!] Skipping factory/runtime bad block %u (spare[0..1]=%02X %02X)\n",
+                   phys, spare0[0], spare0[1]);
+            continue;
+        }
+        info[i].is_good = true;
+        if (memcmp(main0 + 0x0C, "XSR2", 4) == 0) {
+            info[i].has_xsr2 = true;
+            info[i].lbn = rd_le32(main0 + 0x10);
+            info[i].gen = rd_le32(main0 + 0x14);
+            info[i].erase_cnt = rd_le32(main0 + 0x1C);
+            info[i].active = rd_le32(main0 + 0x20);
+            info[i].valid_stl = (rd_le32(main0 + 0x38) == 0x5A5A5A5AU &&
+                                 rd_le32(main0 + 0x40) == 0x00000023U &&
+                                 rd_le32(main0 + 0x44) == 0xFFFFFFDCU &&
+                                 spare0[14] == 0x00U);
+            if (info[i].active == 1 && info[i].lbn < IFS_XSR2_LOGICAL_BLOCKS) {
+                active[n_active].lbn = info[i].lbn;
+                active[n_active].gen = info[i].gen;
+                active[n_active].phys_blk = phys;
+                n_active++;
+            }
+        }
+    }
+
+    qsort(active, n_active, sizeof(active[0]), cmp_ifs_active);
+
+    bool has_live_fat = false;
+    if (!s->config.format_ifs && n_active > 0) {
+        printf("[*] Reassembling live IFS (%zu active XSR2 blocks)...\n", n_active);
+        for (size_t k = 0; k < n_active; k++) {
+            uint32_t phys = active[k].phys_blk;
+            uint32_t lbn = active[k].lbn;
+            for (uint32_t p = 1; p < ONENAND_PAGES_PER_BLOCK; p++) {
+                uint8_t main_p[ONENAND_PAGE_SIZE];
+                uint8_t spare_p[ONENAND_SPARE_SIZE];
+                uint32_t st = 0;
+                if (flasher_ofls_read_page_raw_ex(s, phys, p, main_p, spare_p, &st, NULL) != 0) {
+                    continue;
+                }
+                for (uint32_t sec = 0; sec < 4; sec++) {
+                    const uint8_t *sp = spare_p + sec * 16;
+                    if (sp[4] == 0x08 && (uint8_t)(sp[2] ^ sp[3]) == 0xFF &&
+                        sp[2] < IFS_XSR2_SECTORS_PER_BLOCK) {
+                        size_t lsn = (size_t)lbn * IFS_XSR2_SECTORS_PER_BLOCK + sp[2];
+                        memcpy(img + lsn * 512U, main_p + sec * 512U, 512U);
+                    }
+                }
+            }
+            if ((k + 1) % 50 == 0 || k + 1 == n_active) {
+                printf("    Read %zu/%zu XSR2 blocks\r", k + 1, n_active);
+                fflush(stdout);
+            }
+        }
+        printf("\n");
+        has_live_fat = dffs_is_valid_fat16_bpb(img, IFS_FAT16_IMAGE_SIZE);
+    }
+
+    if (has_live_fat) {
+        printf("[+] Live KFAT0 FAT16 volume detected; updating in-place.\n");
+        memcpy(orig_img, img, IFS_FAT16_IMAGE_SIZE);
+    } else {
+        printf("[!] No live KFAT0 FAT16 found; formatting fresh IFS volume.\n");
+        if (dffs_init_empty_fat16(img, IFS_FAT16_IMAGE_SIZE) != 0) {
+            free(img);
+            free(orig_img);
+            return -1;
+        }
+    }
+
+    if (dffs_apply_idf(img, IFS_FAT16_IMAGE_SIZE, idf, idf_len) != 0) {
+        free(img);
+        free(orig_img);
+        return -1;
+    }
+
+    /* Track which physical blocks are in use and which belong to the final volume */
+    bool used_phys[IFS_PART_BLOCK_COUNT];
+    bool kept_phys[IFS_PART_BLOCK_COUNT];
+    memset(used_phys, 0, sizeof(used_phys));
+    memset(kept_phys, 0, sizeof(kept_phys));
+    uint32_t lbn_copy_count[IFS_XSR2_LOGICAL_BLOCKS];
+    uint32_t lbn_first_phys[IFS_XSR2_LOGICAL_BLOCKS];
+    uint32_t lbn_max_gen[IFS_XSR2_LOGICAL_BLOCKS];
+    memset(lbn_copy_count, 0, sizeof(lbn_copy_count));
+    memset(lbn_first_phys, 0, sizeof(lbn_first_phys));
+    memset(lbn_max_gen, 0, sizeof(lbn_max_gen));
+
+    if (!s->config.format_ifs) {
+        for (uint32_t i = 0; i < IFS_PART_BLOCK_COUNT; i++) {
+            if (info[i].is_good && info[i].has_xsr2 && info[i].active == 1 &&
+                info[i].lbn < IFS_XSR2_LOGICAL_BLOCKS) {
+                uint32_t lbn = info[i].lbn;
+                if (lbn_copy_count[lbn] == 0 || info[i].gen > lbn_max_gen[lbn]) {
+                    lbn_max_gen[lbn] = info[i].gen;
+                }
+                if (lbn_copy_count[lbn] == 0) {
+                    lbn_first_phys[lbn] = IFS_PART_START_BLOCK + i;
+                }
+                lbn_copy_count[lbn]++;
+                used_phys[i] = true;
+            }
+        }
+    }
+
+    const size_t lbn_bytes = (size_t)IFS_XSR2_SECTORS_PER_BLOCK * 512U;
+    uint32_t blocks_written = 0;
+    uint32_t blocks_skipped = 0;
+
+    for (uint32_t lbn = 0; lbn < IFS_XSR2_LOGICAL_BLOCKS; lbn++) {
+        const uint8_t *lbn_data = img + (size_t)lbn * lbn_bytes;
+        bool is_nonzero = (lbn < 2);
+        if (!is_nonzero) {
+            for (size_t b = 0; b < lbn_bytes; b++) {
+                if (lbn_data[b] != 0) { is_nonzero = true; break; }
+            }
+        }
+
+        if (has_live_fat && lbn_copy_count[lbn] == 1) {
+            uint32_t rel = lbn_first_phys[lbn] - IFS_PART_START_BLOCK;
+            if (info[rel].valid_stl &&
+                memcmp(lbn_data, orig_img + (size_t)lbn * lbn_bytes, lbn_bytes) == 0) {
+                kept_phys[rel] = true;
+                blocks_skipped++;
+                continue;
+            }
+        }
+
+        if (!is_nonzero && lbn_copy_count[lbn] == 0) {
+            continue;
+        }
+
+        /* Find a target good physical block (prefer existing or first free) */
+        int target_rel = -1;
+        if (lbn_copy_count[lbn] > 0) {
+            uint32_t cand = lbn_first_phys[lbn] - IFS_PART_START_BLOCK;
+            if (info[cand].is_good) target_rel = (int)cand;
+        }
+        if (target_rel < 0) {
+            for (uint32_t i = 0; i < IFS_PART_BLOCK_COUNT; i++) {
+                if (info[i].is_good && !used_phys[i]) {
+                    target_rel = (int)i;
+                    break;
+                }
+            }
+        }
+
+        bool wrote = false;
+        while (target_rel >= 0 && !wrote) {
+            uint32_t phys = IFS_PART_START_BLOCK + (uint32_t)target_rel;
+            used_phys[target_rel] = true;
+
+            if (flasher_ofls_erase(s, phys, 1) != 0) {
+                printf("[!] Erase failed on IFS block %u; marking bad and reallocating.\n", phys);
+                info[target_rel].is_good = false;
+                target_rel = -1;
+                for (uint32_t i = 0; i < IFS_PART_BLOCK_COUNT; i++) {
+                    if (info[i].is_good && !used_phys[i]) {
+                        target_rel = (int)i;
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            uint8_t p00_main[ONENAND_PAGE_SIZE];
+            uint8_t p00_spare[ONENAND_SPARE_SIZE];
+            uint32_t new_gen = (lbn_copy_count[lbn] > 0) ? (lbn_max_gen[lbn] + 1U) : 0U;
+            uint32_t ecnt = info[target_rel].erase_cnt + 1U;
+            dffs_build_xsr2_p00(p00_main, p00_spare, lbn, new_gen, ecnt, 1U);
+
+            if (flasher_ofls_write_page_raw(s, phys, 0, p00_main, p00_spare) != 0) {
+                info[target_rel].is_good = false;
+                target_rel = -1;
+                continue;
+            }
+
+            bool page_err = false;
+            for (uint32_t p = 1; p <= 60; p++) {
+                uint8_t sp[ONENAND_SPARE_SIZE];
+                dffs_build_xsr2_data_spare(sp, (uint8_t)((p - 1U) * 4U));
+                const uint8_t *pdata = lbn_data + (size_t)(p - 1U) * ONENAND_PAGE_SIZE;
+                if (flasher_ofls_write_page_raw(s, phys, p, pdata, sp) != 0) {
+                    page_err = true;
+                    break;
+                }
+            }
+            if (page_err) {
+                info[target_rel].is_good = false;
+                target_rel = -1;
+                continue;
+            }
+
+            kept_phys[target_rel] = true;
+            wrote = true;
+            blocks_written++;
+            printf("    Written LBN %u -> phys %u (%u updated, %u unchanged)\r",
+                   lbn, phys, blocks_written, blocks_skipped);
+            fflush(stdout);
+        }
+
+        if (!wrote) {
+            fprintf(stderr, "\n[-] Out of good IFS blocks while writing LBN %u!\n", lbn);
+            free(img);
+            free(orig_img);
+            return -1;
+        }
+    }
+
+    /* Clean up all remaining stale/unused good blocks so XSR2 never sees old logs */
+    printf("\n[*] Cleaning stale/unused IFS blocks into XSR2 free pool...\n");
+    uint32_t pool_cleaned = 0;
+    for (uint32_t i = 0; i < IFS_PART_BLOCK_COUNT; i++) {
+        if (!info[i].is_good || kept_phys[i]) continue;
+        if (info[i].valid_stl && info[i].has_xsr2 && info[i].lbn == 0xFFFFFFFFU &&
+            info[i].gen == 0xFFFFFFFFU && info[i].active == 1U) {
+            continue; /* already a clean free-pool block */
+        }
+        uint32_t phys = IFS_PART_START_BLOCK + i;
+        if (flasher_ofls_erase(s, phys, 1) == 0) {
+            uint8_t fm[ONENAND_PAGE_SIZE], fs[ONENAND_SPARE_SIZE];
+            dffs_build_xsr2_p00(fm, fs, 0xFFFFFFFFU, 0xFFFFFFFFU,
+                                info[i].erase_cnt + 1U, 1U);
+            if (flasher_ofls_write_page_raw(s, phys, 0, fm, fs) == 0) {
+                pool_cleaned++;
+            }
+        }
+    }
+
+    printf("[+] DFFS/IFS update complete: %u block(s) written, %u unchanged, %u pool block(s) cleaned.\n",
+           blocks_written, blocks_skipped, pool_cleaned);
+
+    free(img);
+    free(orig_img);
+    return 0;
+}
+
 int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
     if (!s || !fls_path || access(fls_path, R_OK) != 0) {
         fprintf(stderr, "[-] Cannot access FLS container: %s (%s)\n", fls_path ? fls_path : "<null>", strerror(errno));
@@ -3271,11 +3621,15 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
         const uint8_t *p = fls_get_image_data(fls, chunks[0], &n);
         if (p && n >= 16) {
             if (memcmp(p + 12, "IDF@", 4) == 0) {
-                fprintf(stderr, "[-] %s is a DFFS file container (IDF@), not a raw partition image.\n", fls_path);
-                fprintf(stderr, "[-] Applying it requires an IFS/DFFS writer; raw-writing would corrupt IFS.\n");
-                fprintf(stderr, "[-] Refusing. Use the official tool for the customization step.\n");
+                if (!s->config.experimental_dffs) {
+                    fprintf(stderr, "[-] %s is a DFFS file container (IDF@); DFFS/IFS flashing is WIP and disabled by default.\n", fls_path);
+                    fprintf(stderr, "[-] Refusing to modify IFS without --experimental-dffs (returning -1).\n");
+                    fls_close(fls);
+                    return -1;
+                }
+                int rc = flasher_flash_dffs_idf(s, fls_path, p, n);
                 fls_close(fls);
-                return -1;
+                return rc;
             }
             if (memcmp(p + 12, "CJKT", 4) == 0 && start_block != ONENAND_PART_CSC_START) {
                 fprintf(stderr, "[-] %s is a CDS (CJKT) container; its target is the CSC partition.\n", fls_path);

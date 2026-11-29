@@ -158,6 +158,8 @@ static void print_usage(const char *prog) {
     printf("  --cds <file.fls>        Customer Data System (_CDS.fls)\n");
     printf("  --dffs <file.dffs>      Data Flash File System (.dffs; file container, not raw IFS)\n");
     printf("  --skip-csc              Skip CSC/DFFS flash (boot target OS directly)\n");
+    printf("  --format-ifs            Format IFS clean before flashing DFFS (erases user data)\n");
+    printf("  --experimental-dffs     Enable WIP IDF@ / DFFS flashing into IFS\n");
     printf("  --no-auto               Disable automatic detection of companion firmware files\n");
     printf("  --force-auto            Force auto-detection even when specific target files are provided\n");
     printf("  -b, --baud <rate>       Baud rate (default: 115200)\n");
@@ -360,7 +362,9 @@ int main(int argc, char **argv) {
             {"dffs",      required_argument, 0, 1005},
             {"erase-all", no_argument,       0, 1006},
             {"force-dangerous-erase", no_argument, 0, 1008},
-            {"skip-csc",  no_argument,       0, 1007},
+            {"skip-csc",   no_argument,       0, 1007},
+            {"format-ifs",        no_argument,       0, 1015},
+            {"experimental-dffs", no_argument,       0, 1016},
             {"no-auto",   no_argument,       0, 1013},
             {"no-autodetect", no_argument,   0, 1013},
             {"auto",      no_argument,       0, 1014},
@@ -394,6 +398,8 @@ int main(int argc, char **argv) {
                 case 1005: cfg.dffs_path = optarg; break;
                 case 1006: cfg.erase_all = true; break;
                 case 1007: cfg.skip_csc = true; break;
+                case 1015: cfg.format_ifs = true; break;
+                case 1016: cfg.experimental_dffs = true; break;
                 case 1008: cfg.force_dangerous_erase = true; break;
                 case 1013: cfg.no_auto = true; break;
                 case 1014: cfg.force_auto = true; break;

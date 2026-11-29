@@ -24,6 +24,8 @@ typedef struct {
     bool erase_all;           /* Erase whole non-protected flash before writing */
     bool force_dangerous_erase; /* Allow erasing/writing protected calibration & metadata blocks (978..1023) */
     bool skip_csc;            /* Skip CSC / DFFS flashing */
+    bool format_ifs;          /* Format IFS (XSR2+FAT16) from scratch before applying DFFS */
+    bool experimental_dffs;   /* Enable WIP IDF@ / DFFS flashing into IFS */
     bool skip_psi_sha256;     /* Skip SHA-256 integrity verification of PSI binary */
     bool no_auto;             /* Disable automatic detection of companion firmware files */
     bool force_auto;          /* Force automatic detection even when explicit targets are specified */
@@ -187,6 +189,7 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path);
 #define OFLS_CMD_RESET               0x06U
 #define OFLS_CMD_TEST_ECC            0x07U
 #define OFLS_CMD_PAGE_READ_RAW       0x08U
+#define OFLS_CMD_PAGE_WRITE_RAW      0x09U
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;    /* 'OFLS' (0x534C464F) */

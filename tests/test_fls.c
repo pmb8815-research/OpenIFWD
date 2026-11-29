@@ -1,4 +1,5 @@
 #include "fls.h"
+#include "dffs.h"
 #include "protocol.h"
 #include "flasher.h"
 
@@ -610,6 +611,55 @@ static void test_boot_flag_protection_and_geometry(void) {
     printf("[TEST] Boot Status Flag protection & geometry PASSED!\n");
 }
 
+static void test_dffs_idf_application(void) {
+    printf("[TEST] Testing DFFS (IDF@) -> FAT16 -> XSR2 pipeline...\n");
+    const char *dffs_path = "/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222OXEMJ1_CSC.dffs";
+    fls_file_t *fls = fls_open(dffs_path);
+    assert(fls != NULL);
+
+    const fls_chunk_info_t *c = fls_find_chunk(fls, FLS_TAG_IMAGE_DATA);
+    assert(c != NULL);
+    size_t idf_len = 0;
+    const uint8_t *idf = fls_get_image_data(fls, c, &idf_len);
+    assert(idf != NULL && idf_len > 32);
+    assert(memcmp(idf + 12, "IDF@", 4) == 0);
+
+    uint8_t *img = calloc(1, IFS_FAT16_IMAGE_SIZE);
+    assert(img != NULL);
+    assert(dffs_init_empty_fat16(img, IFS_FAT16_IMAGE_SIZE) == 0);
+    assert(dffs_is_valid_fat16_bpb(img, IFS_FAT16_IMAGE_SIZE));
+    assert(dffs_apply_idf(img, IFS_FAT16_IMAGE_SIZE, idf, idf_len) == 0);
+
+    /* Apply a second time to verify in-place overwrite & cluster freeing */
+    assert(dffs_apply_idf(img, IFS_FAT16_IMAGE_SIZE, idf, idf_len) == 0);
+
+    uint8_t p00_m[2048], p00_s[64], d_s[64];
+    /* Verify byte-for-byte match against stock nand_full_raw.bin block 340+47 */
+    static const uint8_t stock_blk47_hdr[72] = {
+        0x60,0x00,0x01,0x00, 0x0f,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0x58,0x53,0x52,0x32,
+        0x97,0x01,0x00,0x00, 0x08,0x00,0x00,0x00, 0xa5,0xa5,0xa5,0xa5, 0x63,0x05,0x00,0x00,
+        0x01,0x00,0x00,0x00, 0x68,0xfe,0xff,0xff, 0xf7,0xff,0xff,0xff, 0xfe,0xff,0xff,0xff,
+        0xa7,0xac,0xad,0xcd, 0x9c,0xfa,0xff,0xff, 0x5a,0x5a,0x5a,0x5a, 0xff,0xff,0xff,0xff,
+        0x23,0x00,0x00,0x00, 0xdc,0xff,0xff,0xff
+    };
+    dffs_build_xsr2_p00(p00_m, p00_s, 0x197U, 8U, 0x563U, 1U);
+    assert(memcmp(p00_m, stock_blk47_hdr, sizeof(stock_blk47_hdr)) == 0);
+    assert(p00_s[2] == 0x01 && p00_s[3] == 0x00 && p00_s[14] == 0x00);
+
+    dffs_build_xsr2_data_spare(d_s, 16U);
+    assert(d_s[2] == 16U && d_s[3] == (uint8_t)~16U && d_s[4] == 0x08);
+
+    FILE *out = fopen("/tmp/test_dffs_out.img", "wb");
+    if (out) {
+        fwrite(img, 1, IFS_FAT16_IMAGE_SIZE, out);
+        fclose(out);
+    }
+
+    free(img);
+    fls_close(fls);
+    printf("[TEST] DFFS (IDF@) -> FAT16 -> XSR2 pipeline PASSED!\n");
+}
+
 int main(int argc, char **argv) {
     printf("=== Running OpenIFWD Unit Tests ===\n");
     test_protocol_packets();
@@ -631,6 +681,7 @@ int main(int argc, char **argv) {
     test_fls_payload_extraction();
     test_cds_csc_layout();
     test_bsy_code_layout();
+    test_dffs_idf_application();
 
     printf("=== All Tests Passed Successfully! ===\n");
     return 0;
