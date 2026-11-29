@@ -91,7 +91,12 @@ flasher_session_t *flasher_create(transport_t *transport, const flasher_config_t
     return s;
 }
 
+static flasher_session_t *g_active_ofls_session = NULL;
+
 void flasher_destroy(flasher_session_t *session) {
+    if (g_active_ofls_session == session) {
+        g_active_ofls_session = NULL;
+    }
     free(session);
 }
 
@@ -1565,8 +1570,14 @@ int flasher_dump_nand_raw(flasher_session_t *s, uint32_t start_block, uint32_t b
         return -1;
     }
 
-    uint8_t page_buf[ONENAND_PAGE_SIZE];
-    uint8_t spare_buf[ONENAND_SPARE_SIZE];
+    uint8_t *block_raw = (uint8_t *)malloc((size_t)ONENAND_PAGES_PER_BLOCK * ONENAND_RAW_PAGE_SIZE);
+    if (!block_raw) {
+        fprintf(stderr, "[-] Out of memory allocating raw dump block buffer\n");
+        fclose(fout);
+        if (ferr) fclose(ferr);
+        return -1;
+    }
+    uint8_t page_status[ONENAND_PAGES_PER_BLOCK];
     uint32_t pages_done = 0;
     uint32_t ecc_warn = 0;
     uint32_t crc_err = 0;
@@ -1578,71 +1589,105 @@ int flasher_dump_nand_raw(flasher_session_t *s, uint32_t start_block, uint32_t b
 
     for (uint32_t b = 0; b < block_count; b++) {
         uint32_t block = start_block + b;
+        memset(page_status, 0, sizeof(page_status));
 
-        for (uint32_t page = 0; page < ONENAND_PAGES_PER_BLOCK; page++) {
-            uint32_t status = 0;
-            bool spare_unverified = false;
-            int rc = flasher_ofls_read_page_raw_ex(s, block, page, page_buf, spare_buf,
-                                                   &status, &spare_unverified);
-
-            if (rc == 0 || rc == -6) {
-                if (fwrite(page_buf, 1, ONENAND_PAGE_SIZE, fout) != ONENAND_PAGE_SIZE ||
-                    fwrite(spare_buf, 1, ONENAND_SPARE_SIZE, fout) != ONENAND_SPARE_SIZE) {
-                    fprintf(stderr, "\n[-] Failed to write raw page (block %u, page %u)\n", block, page);
-                    fclose(fout);
-                    if (ferr) fclose(ferr);
-                    return -1;
-                }
-
-                if (status == 5) {
+        if (s->ofls_proto_version >= 2U) {
+            int rc = flasher_ofls_read_pages_raw(s, block, 0, ONENAND_PAGES_PER_BLOCK,
+                                                 block_raw, page_status);
+            if (rc != 0 && rc != -6) {
+                fprintf(stderr, "\n[-] Fatal raw-block read error (rc=%d) at block %u; aborting.\n",
+                        rc, block);
+                if (ferr) fprintf(ferr, "# aborted at block %u rc=%d\n", block, rc);
+                free(block_raw);
+                fclose(fout);
+                if (ferr) fclose(ferr);
+                return -1;
+            }
+            if (fwrite(block_raw, ONENAND_RAW_PAGE_SIZE, ONENAND_PAGES_PER_BLOCK, fout) != ONENAND_PAGES_PER_BLOCK) {
+                fprintf(stderr, "\n[-] Failed to write raw block %u\n", block);
+                free(block_raw);
+                fclose(fout);
+                if (ferr) fclose(ferr);
+                return -1;
+            }
+            if (rc == -6) {
+                crc_err++;
+                if (ferr) fprintf(ferr, "%u 0 0x00000000 -6\n", block);
+            }
+            for (uint32_t page = 0; page < ONENAND_PAGES_PER_BLOCK; page++) {
+                if (page_status[page] == 5U) {
                     ecc_warn++;
-                    if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
-                }
-                if (rc == -6) {
-                    crc_err++;
-                    if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
-                }
-                if (spare_unverified && !old_agent_warned) {
-                    fprintf(stderr, "[!] Warning: agent returned a main-area-only CRC; "
-                                    "spare/OOB integrity is not verified. Reset the device "
-                                    "to load the updated agent.\n");
-                    if (ferr) fprintf(ferr, "# warning: spare CRC not verified (old agent)\n");
-                    old_agent_warned = true;
-                }
-            } else {
-                /* No payload for this page: keep the image size deterministic
-                 * and record the hole in the error log. */
-                memset(page_buf, 0xFF, ONENAND_PAGE_SIZE);
-                memset(spare_buf, 0xFF, ONENAND_SPARE_SIZE);
-                if (fwrite(page_buf, 1, ONENAND_PAGE_SIZE, fout) != ONENAND_PAGE_SIZE ||
-                    fwrite(spare_buf, 1, ONENAND_SPARE_SIZE, fout) != ONENAND_SPARE_SIZE) {
-                    fprintf(stderr, "\n[-] Failed to write placeholder page (block %u, page %u)\n", block, page);
-                    fclose(fout);
-                    if (ferr) fclose(ferr);
-                    return -1;
-                }
-
-                read_err++;
-                if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
-
-                bool fatal = (rc == -1 || rc == -2 || rc == -4 || rc == -5);
-                /* status 7 = OneNAND init failure, 0xFFFFFFFF = unknown command:
-                 * continuing would just produce a full image of 0xFF. */
-                if (rc == -3 && (status == 7 || status == 0xFFFFFFFFU)) {
-                    fatal = true;
-                }
-                if (fatal) {
-                    fprintf(stderr, "\n[-] Fatal raw-read error (rc=%d, status=0x%08X) "
-                                    "at block %u page %u; aborting.\n", rc, status, block, page);
-                    if (ferr) fprintf(ferr, "# aborted at block %u page %u rc=%d status=0x%08X\n",
-                                      block, page, rc, status);
-                    fclose(fout);
-                    if (ferr) fclose(ferr);
-                    return -1;
+                    if (ferr) fprintf(ferr, "%u %u 0x00000005 0\n", block, page);
+                } else if (page_status[page] != 0U) {
+                    read_err++;
+                    if (ferr) fprintf(ferr, "%u %u 0x%08X -3\n", block, page, (uint32_t)page_status[page]);
                 }
             }
+            pages_done += ONENAND_PAGES_PER_BLOCK;
+        } else {
+            for (uint32_t page = 0; page < ONENAND_PAGES_PER_BLOCK; page++) {
+                uint8_t *p_main = block_raw + (size_t)page * ONENAND_RAW_PAGE_SIZE;
+                uint8_t *p_spare = p_main + ONENAND_PAGE_SIZE;
+                uint32_t status = 0;
+                bool spare_unverified = false;
+                int rc = flasher_ofls_read_page_raw_ex(s, block, page, p_main, p_spare,
+                                                       &status, &spare_unverified);
 
-            pages_done++;
+                if (rc == 0 || rc == -6) {
+                    if (fwrite(p_main, 1, ONENAND_RAW_PAGE_SIZE, fout) != ONENAND_RAW_PAGE_SIZE) {
+                        fprintf(stderr, "\n[-] Failed to write raw page (block %u, page %u)\n", block, page);
+                        free(block_raw);
+                        fclose(fout);
+                        if (ferr) fclose(ferr);
+                        return -1;
+                    }
+
+                    if (status == 5) {
+                        ecc_warn++;
+                        if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
+                    }
+                    if (rc == -6) {
+                        crc_err++;
+                        if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
+                    }
+                    if (spare_unverified && !old_agent_warned) {
+                        fprintf(stderr, "[!] Warning: agent returned a main-area-only CRC; "
+                                        "spare/OOB integrity is not verified. Reset the device "
+                                        "to load the updated agent.\n");
+                        if (ferr) fprintf(ferr, "# warning: spare CRC not verified (old agent)\n");
+                        old_agent_warned = true;
+                    }
+                } else {
+                    memset(p_main, 0xFF, ONENAND_RAW_PAGE_SIZE);
+                    if (fwrite(p_main, 1, ONENAND_RAW_PAGE_SIZE, fout) != ONENAND_RAW_PAGE_SIZE) {
+                        fprintf(stderr, "\n[-] Failed to write placeholder page (block %u, page %u)\n", block, page);
+                        free(block_raw);
+                        fclose(fout);
+                        if (ferr) fclose(ferr);
+                        return -1;
+                    }
+
+                    read_err++;
+                    if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
+
+                    bool fatal = (rc == -1 || rc == -2 || rc == -4 || rc == -5);
+                    if (rc == -3 && (status == 7 || status == 0xFFFFFFFFU)) {
+                        fatal = true;
+                    }
+                    if (fatal) {
+                        fprintf(stderr, "\n[-] Fatal raw-read error (rc=%d, status=0x%08X) "
+                                        "at block %u page %u; aborting.\n", rc, status, block, page);
+                        if (ferr) fprintf(ferr, "# aborted at block %u page %u rc=%d status=0x%08X\n",
+                                          block, page, rc, status);
+                        free(block_raw);
+                        fclose(fout);
+                        if (ferr) fclose(ferr);
+                        return -1;
+                    }
+                }
+
+                pages_done++;
+            }
         }
 
         struct timespec now;
@@ -1659,6 +1704,7 @@ int flasher_dump_nand_raw(flasher_session_t *s, uint32_t start_block, uint32_t b
         fflush(stdout);
     }
 
+    free(block_raw);
     fclose(fout);
     if (ferr) {
         fprintf(ferr, "# summary: pages=%u ecc=%u crc=%u read_errors=%u\n",
@@ -1846,16 +1892,39 @@ int flasher_boot_ram(flasher_session_t *s, uint32_t ram_addr, const uint8_t *dat
  * ============================================================================ */
 
 static uint32_t ofls_crc32(const void *data, size_t len) {
+    static uint32_t table[256];
+    static bool ready = false;
+    if (!ready) {
+        for (uint32_t i = 0; i < 256U; i++) {
+            uint32_t c = i;
+            for (int j = 0; j < 8; j++) {
+                c = (c & 1U) ? ((c >> 1) ^ 0xEDB88320U) : (c >> 1);
+            }
+            table[i] = c;
+        }
+        ready = true;
+    }
+
     const uint8_t *p = (const uint8_t *)data;
     uint32_t crc = 0xFFFFFFFFU;
     for (size_t i = 0; i < len; i++) {
-        crc ^= p[i];
-        for (int j = 0; j < 8; j++) {
-            if (crc & 1) crc = (crc >> 1) ^ 0xEDB88320U;
-            else crc >>= 1;
-        }
+        crc = table[(crc ^ p[i]) & 0xFFU] ^ (crc >> 8);
     }
     return ~crc;
+}
+
+static int ofls_read_exact(transport_t *t, void *buf, size_t len, int timeout_ms) {
+    if (!t || !buf) return -1;
+    uint8_t *dst = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        int n = transport_read(t, dst + got, len - got, timeout_ms);
+        if (n <= 0) {
+            return (got > 0) ? (int)got : n;
+        }
+        got += (size_t)n;
+    }
+    return (int)got;
 }
 
 static int ofls_send_cmd(flasher_session_t *s, uint32_t cmd_id, uint32_t addr, uint32_t length, ofls_resp_t *out_resp, int timeout_ms) {
@@ -1873,7 +1942,7 @@ static int ofls_send_cmd(flasher_session_t *s, uint32_t cmd_id, uint32_t addr, u
     }
 
     ofls_resp_t resp;
-    int r = transport_read(s->transport, &resp, sizeof(resp), timeout_ms);
+    int r = ofls_read_exact(s->transport, &resp, sizeof(resp), timeout_ms);
     if (r != (int)sizeof(resp)) {
         fprintf(stderr, "[-] Incomplete OFLS response (got %d bytes, expected %zu)\n", r, sizeof(resp));
         return -2;
@@ -1891,8 +1960,6 @@ static int ofls_send_cmd(flasher_session_t *s, uint32_t cmd_id, uint32_t addr, u
     return 0;
 }
 
-static flasher_session_t *g_active_ofls_session = NULL;
-
 int flasher_start_open_flasher(flasher_session_t *s) {
     if (!s || !s->transport) return -1;
     if (g_active_ofls_session == s) return 0;
@@ -1901,9 +1968,11 @@ int flasher_start_open_flasher(flasher_session_t *s) {
     ofls_cmd_t probe_cmd = {MAGIC_OFLS_CMD, OFLS_CMD_PING, 0, 0};
     if (transport_write(s->transport, &probe_cmd, sizeof(probe_cmd)) == (int)sizeof(probe_cmd)) {
         ofls_resp_t probe_resp;
-        int pr = transport_read(s->transport, &probe_resp, sizeof(probe_resp), 200);
+        int pr = ofls_read_exact(s->transport, &probe_resp, sizeof(probe_resp), 200);
         if (pr == (int)sizeof(probe_resp) && probe_resp.magic == MAGIC_OFLS_RESP && probe_resp.status == 0) {
-            printf("[+] Open Flasher agent is already active and responding on EP 0x83!\n");
+            s->ofls_proto_version = probe_resp.bytes_done;
+            printf("[+] Open Flasher agent is already active and responding on EP 0x83! (proto v%u)\n",
+                   s->ofls_proto_version);
             g_active_ofls_session = s;
             return 0;
         }
@@ -2051,9 +2120,10 @@ int flasher_start_open_flasher(flasher_session_t *s) {
     /* 9. Read Open Flasher Startup Beacon ("RESP" / "PONG") on EP 0x83 */
     printf("[*] Waiting for Open Flasher startup beacon on EP 0x83...\n");
     ofls_resp_t beacon;
-    int bn = transport_read(s->transport, &beacon, sizeof(beacon), 5000);
+    int bn = ofls_read_exact(s->transport, &beacon, sizeof(beacon), 5000);
     if (bn == (int)sizeof(beacon) && beacon.magic == MAGIC_OFLS_RESP && beacon.crc32 == MAGIC_OFLS_PONG) {
-        printf("[+] Connected to Open Flasher Agent! Protocol version: %u\n", beacon.bytes_done);
+        s->ofls_proto_version = beacon.bytes_done;
+        printf("[+] Connected to Open Flasher Agent! Protocol version: %u\n", s->ofls_proto_version);
         g_active_ofls_session = s;
         return 0;
     }
@@ -2412,6 +2482,208 @@ int flasher_ofls_read_page_raw(flasher_session_t *s, uint32_t block, uint32_t pa
     return rc;
 }
 
+static int ofls_write_pages_impl(flasher_session_t *s, uint32_t block, uint32_t start_page,
+                                 uint32_t page_count, const uint8_t *data, bool raw) {
+    if (!s || !s->transport || !data || page_count == 0 ||
+        page_count > ONENAND_PAGES_PER_BLOCK ||
+        start_page > (ONENAND_PAGES_PER_BLOCK - page_count)) {
+        return -1;
+    }
+
+    if (ONENAND_IS_PROTECTED_BLOCK(block)) {
+        if (!s->config.force_dangerous_erase) {
+            fprintf(stderr, "[-] ERROR: Block %u is in protected calibration/metadata area (978..1023)!\n", block);
+            fprintf(stderr, "[-] Operation aborted to prevent permanent loss of RF calibration/NVRAM data.\n");
+            return -EPERM;
+        }
+    }
+
+    if (flasher_start_open_flasher(s) != 0) return -1;
+
+    size_t stride = raw ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
+    if (s->ofls_proto_version < 2U) {
+        for (uint32_t i = 0; i < page_count; i++) {
+            const uint8_t *p = data + (size_t)i * stride;
+            int rc = raw
+                ? flasher_ofls_write_page_raw(s, block, start_page + i, p, p + ONENAND_PAGE_SIZE)
+                : flasher_ofls_write_page(s, block, start_page + i, p, ONENAND_PAGE_SIZE);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+
+    size_t payload_bytes = (size_t)page_count * stride;
+    uint8_t *tx_buf = (uint8_t *)malloc(payload_bytes + 4U);
+    if (!tx_buf) return -1;
+
+    memcpy(tx_buf, data, payload_bytes);
+    uint32_t expected_crc = ofls_crc32(tx_buf, payload_bytes);
+    tx_buf[payload_bytes + 0] = (uint8_t)(expected_crc & 0xFFU);
+    tx_buf[payload_bytes + 1] = (uint8_t)((expected_crc >> 8) & 0xFFU);
+    tx_buf[payload_bytes + 2] = (uint8_t)((expected_crc >> 16) & 0xFFU);
+    tx_buf[payload_bytes + 3] = (uint8_t)((expected_crc >> 24) & 0xFFU);
+
+    uint32_t packed_len = ((start_page & 0xFFFFU) << 16) | (page_count & 0xFFFFU);
+    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, raw ? OFLS_CMD_PAGES_WRITE_RAW : OFLS_CMD_PAGES_WRITE,
+                      block, packed_len};
+
+    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
+        fprintf(stderr, "[-] Failed to write OFLS Batch Write command\n");
+        free(tx_buf);
+        return -1;
+    }
+
+    if (transport_write(s->transport, tx_buf, payload_bytes + 4U) != (int)(payload_bytes + 4U)) {
+        fprintf(stderr, "[-] Failed to stream %zu-byte batch write payload\n", payload_bytes);
+        free(tx_buf);
+        return -1;
+    }
+    free(tx_buf);
+
+    ofls_resp_t resp;
+    int r = ofls_read_exact(s->transport, &resp, sizeof(resp), 15000);
+    if (r != (int)sizeof(resp) || resp.magic != MAGIC_OFLS_RESP) {
+        fprintf(stderr, "[-] Failed reading OFLS Batch Write response\n");
+        return -2;
+    }
+
+    if (resp.status == IFWD_ERR_NVRAM_PROTECTED) {
+        fprintf(stderr, "[-] Agent rejected batch write: Block %u is protected!\n", block);
+        return -EPERM;
+    }
+
+    if (resp.status == 8U) {
+        fprintf(stderr, "[-] OFLS Batch Write aborted before flash program: USB CRC mismatch "
+                        "(blk=%u, agent CRC=0x%08X, exp=0x%08X)\n",
+                block, resp.crc32, expected_crc);
+        return -3;
+    }
+
+    if (resp.status == 0U && resp.bytes_done == payload_bytes && resp.crc32 == expected_crc) {
+        return 0;
+    }
+
+    fprintf(stderr, "[-] OFLS Batch Write failed (blk=%u pg=%u+%u): status=0x%08X, bytes=%u, CRC=0x%08X (exp 0x%08X)\n",
+            block, start_page, page_count, resp.status, resp.bytes_done, resp.crc32, expected_crc);
+    return -3;
+}
+
+static int ofls_read_pages_impl(flasher_session_t *s, uint32_t block, uint32_t start_page,
+                                uint32_t page_count, uint8_t *out_data, uint8_t *out_page_status,
+                                bool raw) {
+    if (!s || !s->transport || !out_data || page_count == 0 ||
+        page_count > ONENAND_PAGES_PER_BLOCK ||
+        start_page > (ONENAND_PAGES_PER_BLOCK - page_count)) {
+        return -1;
+    }
+
+    if (flasher_start_open_flasher(s) != 0) return -1;
+
+    size_t stride = raw ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
+    if (s->ofls_proto_version < 2U) {
+        int worst_rc = 0;
+        for (uint32_t i = 0; i < page_count; i++) {
+            uint8_t *dst = out_data + (size_t)i * stride;
+            if (raw) {
+                uint32_t st = 0;
+                bool unverified = false;
+                int rc = flasher_ofls_read_page_raw_ex(s, block, start_page + i, dst,
+                                                       dst + ONENAND_PAGE_SIZE, &st, &unverified);
+                if (rc == 0 || rc == -6) {
+                    if (out_page_status) out_page_status[i] = (uint8_t)(st & 0xFFU);
+                    if (rc == -6) worst_rc = -6;
+                } else {
+                    memset(dst, 0xFF, stride);
+                    if (out_page_status) out_page_status[i] = st ? (uint8_t)(st & 0xFFU) : 6U;
+                    if (!out_page_status || (rc == -3 && (st == 7U || st == 0xFFFFFFFFU)) ||
+                        rc == -1 || rc == -2 || rc == -4 || rc == -5) {
+                        return rc;
+                    }
+                }
+            } else {
+                int rc = flasher_ofls_read_page(s, block, start_page + i, dst, ONENAND_PAGE_SIZE);
+                if (out_page_status) out_page_status[i] = (rc == 0) ? 0U : 6U;
+                if (rc != 0) return rc;
+            }
+        }
+        return worst_rc;
+    }
+
+    size_t payload_bytes = (size_t)page_count * stride;
+    size_t xfer_bytes    = payload_bytes + ONENAND_PAGES_PER_BLOCK;
+    uint32_t packed_len  = ((start_page & 0xFFFFU) << 16) | (page_count & 0xFFFFU);
+    ofls_cmd_t cmd       = {MAGIC_OFLS_CMD, raw ? OFLS_CMD_PAGES_READ_RAW : OFLS_CMD_PAGES_READ,
+                            block, packed_len};
+
+    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
+        fprintf(stderr, "[-] Failed to write OFLS Batch Read command\n");
+        return -1;
+    }
+
+    ofls_resp_t resp;
+    int r = ofls_read_exact(s->transport, &resp, sizeof(resp), 10000);
+    if (r != (int)sizeof(resp) || resp.magic != MAGIC_OFLS_RESP) {
+        fprintf(stderr, "[-] Failed reading OFLS Batch Read response header\n");
+        return -2;
+    }
+
+    if (resp.bytes_done != payload_bytes) {
+        fprintf(stderr, "[-] OFLS Batch Read error (blk=%u pg=%u+%u): status=0x%08X, bytes=%u (exp %zu)\n",
+                block, start_page, page_count, resp.status, resp.bytes_done, payload_bytes);
+        return -3;
+    }
+
+    uint8_t *rx_buf = (uint8_t *)malloc(xfer_bytes);
+    if (!rx_buf) return -1;
+
+    int pr = ofls_read_exact(s->transport, rx_buf, xfer_bytes, 15000);
+    if (pr != (int)xfer_bytes) {
+        fprintf(stderr, "[-] Incomplete batch payload received (got %d bytes, expected %zu)\n", pr, xfer_bytes);
+        free(rx_buf);
+        return -4;
+    }
+
+    memcpy(out_data, rx_buf, payload_bytes);
+    if (out_page_status) {
+        memcpy(out_page_status, rx_buf + payload_bytes, page_count);
+    }
+
+    uint32_t calc_crc = ofls_crc32(rx_buf, xfer_bytes);
+    free(rx_buf);
+
+    if (calc_crc != resp.crc32) {
+        fprintf(stderr, "[-] CRC32 mismatch on batch read (block %u): agent=0x%08X, host=0x%08X\n",
+                block, resp.crc32, calc_crc);
+        return -6;
+    }
+
+    if (!out_page_status && resp.status == 6U) {
+        return -3;
+    }
+
+    return 0;
+}
+
+int flasher_ofls_write_pages(flasher_session_t *s, uint32_t block, uint32_t start_page,
+                             uint32_t page_count, const uint8_t *data) {
+    return ofls_write_pages_impl(s, block, start_page, page_count, data, false);
+}
+
+int flasher_ofls_write_pages_raw(flasher_session_t *s, uint32_t block, uint32_t start_page,
+                                 uint32_t page_count, const uint8_t *raw_data) {
+    return ofls_write_pages_impl(s, block, start_page, page_count, raw_data, true);
+}
+
+int flasher_ofls_read_pages(flasher_session_t *s, uint32_t block, uint32_t start_page,
+                            uint32_t page_count, uint8_t *out_data, uint8_t *out_page_status) {
+    return ofls_read_pages_impl(s, block, start_page, page_count, out_data, out_page_status, false);
+}
+
+int flasher_ofls_read_pages_raw(flasher_session_t *s, uint32_t block, uint32_t start_page,
+                                uint32_t page_count, uint8_t *out_raw_data, uint8_t *out_page_status) {
+    return ofls_read_pages_impl(s, block, start_page, page_count, out_raw_data, out_page_status, true);
+}
+
 int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *out_spare) {
     if (!s || !s->transport) return -1;
 
@@ -2712,7 +2984,7 @@ int flasher_flash_binary_to_partition(flasher_session_t *s, const char *bin_path
     }
 
     /* 2. Program pages */
-    uint8_t page_buf[ONENAND_PAGE_SIZE];
+    uint8_t block_buf[ONENAND_BLOCK_SIZE];
     uint32_t total_pages = (uint32_t)((file_sz + ONENAND_PAGE_SIZE - 1) / ONENAND_PAGE_SIZE);
     uint32_t pages_done = 0;
 
@@ -2721,33 +2993,35 @@ int flasher_flash_binary_to_partition(flasher_session_t *s, const char *bin_path
 
     for (uint32_t b = 0; b < blocks_needed; b++) {
         uint32_t blk = start_block + b;
-        for (uint32_t p = 0; p < ONENAND_PAGES_PER_BLOCK; p++) {
-            if (pages_done >= total_pages) break;
+        uint32_t remaining = total_pages - pages_done;
+        uint32_t count = (remaining > ONENAND_PAGES_PER_BLOCK) ? ONENAND_PAGES_PER_BLOCK : remaining;
+        if (count == 0) break;
 
-            memset(page_buf, 0xFF, sizeof(page_buf));
-            size_t nread = fread(page_buf, 1, sizeof(page_buf), f);
+        memset(block_buf, 0xFF, (size_t)count * ONENAND_PAGE_SIZE);
+        for (uint32_t p = 0; p < count; p++) {
+            size_t nread = fread(block_buf + (size_t)p * ONENAND_PAGE_SIZE, 1, ONENAND_PAGE_SIZE, f);
             if (nread == 0 && ferror(f)) {
                 fprintf(stderr, "\n[-] Read error reading %s at block %u, page %u\n", bin_path, blk, p);
                 fclose(f);
                 return -1;
             }
-
-            if (flasher_ofls_write_page(s, blk, p, page_buf, sizeof(page_buf)) != 0) {
-                fprintf(stderr, "\n[-] Write failed at Block %u, Page %u\n", blk, p);
-                fclose(f);
-                return -1;
-            }
-
-            pages_done++;
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            double elapsed = (now.tv_sec - start_time.tv_sec) + (now.tv_nsec - start_time.tv_nsec) / 1e9;
-            double speed_kb = (elapsed > 0.05) ? (((size_t)pages_done * 2) / elapsed) : 0.0;
-            int pct = (int)((pages_done * 100ULL) / total_pages);
-            printf("\r[*] [%s] Progress: %3d%% (%u / %u pages, Block %u Page %u, %.1f KB/s)   ",
-                   label, pct, pages_done, total_pages, blk, p, speed_kb);
-            fflush(stdout);
         }
+
+        if (flasher_ofls_write_pages(s, blk, 0, count, block_buf) != 0) {
+            fprintf(stderr, "\n[-] Write failed at Block %u (%u pages)\n", blk, count);
+            fclose(f);
+            return -1;
+        }
+
+        pages_done += count;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double elapsed = (now.tv_sec - start_time.tv_sec) + (now.tv_nsec - start_time.tv_nsec) / 1e9;
+        double speed_kb = (elapsed > 0.05) ? (((size_t)pages_done * 2) / elapsed) : 0.0;
+        int pct = (int)((pages_done * 100ULL) / total_pages);
+        printf("\r[*] [%s] Progress: %3d%% (%u / %u pages, Block %u, %.1f KB/s)   ",
+               label, pct, pages_done, total_pages, blk, speed_kb);
+        fflush(stdout);
     }
 
     fclose(f);
@@ -3045,45 +3319,50 @@ int flasher_flash_slb(flasher_session_t *s, const char *slb_path) {
 
     /* 3. Program pages: preserved header, then the SLB body at 0x1000 */
     uint32_t total_pages = (uint32_t)((total_bytes + ONENAND_PAGE_SIZE - 1) / ONENAND_PAGE_SIZE);
-    uint8_t page_buf[ONENAND_PAGE_SIZE];
 
     struct timespec start_time;
     clock_gettime(CLOCK_MONOTONIC, &start_time);
 
-    for (uint32_t pages_done = 0; pages_done < total_pages; pages_done++) {
+    uint8_t block_buf[ONENAND_BLOCK_SIZE];
+    for (uint32_t pages_done = 0; pages_done < total_pages; ) {
         uint32_t blk = start_block + (pages_done / ONENAND_PAGES_PER_BLOCK);
-        uint32_t page = pages_done % ONENAND_PAGES_PER_BLOCK;
+        uint32_t remaining = total_pages - pages_done;
+        uint32_t count = (remaining > ONENAND_PAGES_PER_BLOCK) ? ONENAND_PAGES_PER_BLOCK : remaining;
 
-        size_t offset = (size_t)pages_done * ONENAND_PAGE_SIZE;
-        memset(page_buf, 0xFF, sizeof(page_buf));
+        for (uint32_t i = 0; i < count; i++) {
+            uint8_t *dst = block_buf + (size_t)i * ONENAND_PAGE_SIZE;
+            size_t offset = (size_t)(pages_done + i) * ONENAND_PAGE_SIZE;
+            memset(dst, 0xFF, ONENAND_PAGE_SIZE);
 
-        if (offset < slb_hdr_size) {
-            size_t copy_sz = slb_hdr_size - offset;
-            if (copy_sz > ONENAND_PAGE_SIZE) copy_sz = ONENAND_PAGE_SIZE;
-            memcpy(page_buf, slb_hdr + offset, copy_sz);
-        } else {
-            size_t poff = offset - slb_hdr_size;
-            if (poff < payload_len) {
-                size_t copy_sz = payload_len - poff;
+            if (offset < slb_hdr_size) {
+                size_t copy_sz = slb_hdr_size - offset;
                 if (copy_sz > ONENAND_PAGE_SIZE) copy_sz = ONENAND_PAGE_SIZE;
-                memcpy(page_buf, payload + poff, copy_sz);
+                memcpy(dst, slb_hdr + offset, copy_sz);
+            } else {
+                size_t poff = offset - slb_hdr_size;
+                if (poff < payload_len) {
+                    size_t copy_sz = payload_len - poff;
+                    if (copy_sz > ONENAND_PAGE_SIZE) copy_sz = ONENAND_PAGE_SIZE;
+                    memcpy(dst, payload + poff, copy_sz);
+                }
             }
         }
 
-        if (flasher_ofls_write_page(s, blk, page, page_buf, sizeof(page_buf)) != 0) {
-            fprintf(stderr, "\n[-] SLB write failed at Block %u, Page %u (page %u / %u)\n",
-                    blk, page, pages_done + 1, total_pages);
+        if (flasher_ofls_write_pages(s, blk, 0, count, block_buf) != 0) {
+            fprintf(stderr, "\n[-] SLB write failed at Block %u (%u pages, page %u / %u)\n",
+                    blk, count, pages_done + 1, total_pages);
             fls_close(fls);
             return -1;
         }
+        pages_done += count;
 
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         double elapsed = (now.tv_sec - start_time.tv_sec) + (now.tv_nsec - start_time.tv_nsec) / 1e9;
-        double speed_kb = (elapsed > 0.05) ? (((size_t)(pages_done + 1) * 2) / elapsed) : 0.0;
-        int pct = (int)(((pages_done + 1) * 100ULL) / total_pages);
-        printf("\r[*] [SLB] Progress: %3d%% (%u / %u pages, Block %u Page %u, %.1f KB/s)   ",
-               pct, pages_done + 1, total_pages, blk, page, speed_kb);
+        double speed_kb = (elapsed > 0.05) ? (((size_t)pages_done * 2) / elapsed) : 0.0;
+        int pct = (int)((pages_done * 100ULL) / total_pages);
+        printf("\r[*] [SLB] Progress: %3d%% (%u / %u pages, Block %u, %.1f KB/s)   ",
+               pct, pages_done, total_pages, blk, speed_kb);
         fflush(stdout);
     }
 
@@ -3183,47 +3462,52 @@ static int flasher_flash_layout_container(flasher_session_t *s, fls_file_t *fls,
     }
 
     uint32_t total_pages = (uint32_t)((total + ONENAND_PAGE_SIZE - 1) / ONENAND_PAGE_SIZE);
-    uint8_t page_buf[ONENAND_PAGE_SIZE];
+    uint8_t block_buf[ONENAND_BLOCK_SIZE];
 
     struct timespec start_time;
     clock_gettime(CLOCK_MONOTONIC, &start_time);
 
-    for (uint32_t pages_done = 0; pages_done < total_pages; pages_done++) {
-        size_t v = (size_t)pages_done * ONENAND_PAGE_SIZE;
-        memset(page_buf, 0xFF, sizeof(page_buf));
+    for (uint32_t pages_done = 0; pages_done < total_pages; ) {
+        uint32_t blk = start_block + (pages_done / ONENAND_PAGES_PER_BLOCK);
+        uint32_t remaining = total_pages - pages_done;
+        uint32_t count = (remaining > ONENAND_PAGES_PER_BLOCK) ? ONENAND_PAGES_PER_BLOCK : remaining;
 
-        if (v < hdr_size) {
-            size_t n = hdr_size - v;
-            if (n > ONENAND_PAGE_SIZE) n = ONENAND_PAGE_SIZE;
-            memcpy(page_buf, hdr + v, n);
-        } else {
-            for (size_t i = 0; i < n_chunks; i++) {
-                if (v >= offs[i] && v < offs[i] + lens[i]) {
-                    size_t rel = v - offs[i];
-                    size_t n = lens[i] - rel;
-                    if (n > ONENAND_PAGE_SIZE) n = ONENAND_PAGE_SIZE;
-                    memcpy(page_buf, ptrs[i] + rel, n);
-                    break;
+        for (uint32_t pi = 0; pi < count; pi++) {
+            uint8_t *dst = block_buf + (size_t)pi * ONENAND_PAGE_SIZE;
+            size_t v = (size_t)(pages_done + pi) * ONENAND_PAGE_SIZE;
+            memset(dst, 0xFF, ONENAND_PAGE_SIZE);
+
+            if (v < hdr_size) {
+                size_t n = hdr_size - v;
+                if (n > ONENAND_PAGE_SIZE) n = ONENAND_PAGE_SIZE;
+                memcpy(dst, hdr + v, n);
+            } else {
+                for (size_t i = 0; i < n_chunks; i++) {
+                    if (v >= offs[i] && v < offs[i] + lens[i]) {
+                        size_t rel = v - offs[i];
+                        size_t n = lens[i] - rel;
+                        if (n > ONENAND_PAGE_SIZE) n = ONENAND_PAGE_SIZE;
+                        memcpy(dst, ptrs[i] + rel, n);
+                        break;
+                    }
                 }
             }
         }
 
-        uint32_t blk = start_block + (pages_done / ONENAND_PAGES_PER_BLOCK);
-        uint32_t p   = pages_done % ONENAND_PAGES_PER_BLOCK;
-
-        if (flasher_ofls_write_page(s, blk, p, page_buf, sizeof(page_buf)) != 0) {
-            fprintf(stderr, "\n[-] %s write failed at Block %u, Page %u (page %u / %u)\n",
-                    label, blk, p, pages_done + 1, total_pages);
+        if (flasher_ofls_write_pages(s, blk, 0, count, block_buf) != 0) {
+            fprintf(stderr, "\n[-] %s write failed at Block %u (%u pages, page %u / %u)\n",
+                    label, blk, count, pages_done + 1, total_pages);
             return -1;
         }
+        pages_done += count;
 
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         double elapsed = (now.tv_sec - start_time.tv_sec) + (now.tv_nsec - start_time.tv_nsec) / 1e9;
-        double speed_kb = (elapsed > 0.05) ? (((size_t)(pages_done + 1) * 2) / elapsed) : 0.0;
-        int pct = (int)(((pages_done + 1) * 100ULL) / total_pages);
-        printf("\r[*] [%s] Progress: %3d%% (%u / %u pages, Block %u Page %u, %.1f KB/s)   ",
-               label, pct, pages_done + 1, total_pages, blk, p, speed_kb);
+        double speed_kb = (elapsed > 0.05) ? (((size_t)pages_done * 2) / elapsed) : 0.0;
+        int pct = (int)((pages_done * 100ULL) / total_pages);
+        printf("\r[*] [%s] Progress: %3d%% (%u / %u pages, Block %u, %.1f KB/s)   ",
+               label, pct, pages_done, total_pages, blk, speed_kb);
         fflush(stdout);
     }
 
@@ -3482,29 +3766,18 @@ static int flasher_flash_dffs_idf(flasher_session_t *s, const char *fls_path,
                 continue;
             }
 
-            uint8_t p00_main[ONENAND_PAGE_SIZE];
-            uint8_t p00_spare[ONENAND_SPARE_SIZE];
+            uint8_t raw_lbn[61U * ONENAND_RAW_PAGE_SIZE];
             uint32_t new_gen = (lbn_copy_count[lbn] > 0) ? (lbn_max_gen[lbn] + 1U) : 0U;
             uint32_t ecnt = info[target_rel].erase_cnt + 1U;
-            dffs_build_xsr2_p00(p00_main, p00_spare, lbn, new_gen, ecnt, 1U);
+            dffs_build_xsr2_p00(raw_lbn, raw_lbn + ONENAND_PAGE_SIZE, lbn, new_gen, ecnt, 1U);
 
-            if (flasher_ofls_write_page_raw(s, phys, 0, p00_main, p00_spare) != 0) {
-                info[target_rel].is_good = false;
-                target_rel = -1;
-                continue;
-            }
-
-            bool page_err = false;
             for (uint32_t p = 1; p <= 60; p++) {
-                uint8_t sp[ONENAND_SPARE_SIZE];
-                dffs_build_xsr2_data_spare(sp, (uint8_t)((p - 1U) * 4U));
+                uint8_t *slot = raw_lbn + (size_t)p * ONENAND_RAW_PAGE_SIZE;
                 const uint8_t *pdata = lbn_data + (size_t)(p - 1U) * ONENAND_PAGE_SIZE;
-                if (flasher_ofls_write_page_raw(s, phys, p, pdata, sp) != 0) {
-                    page_err = true;
-                    break;
-                }
+                memcpy(slot, pdata, ONENAND_PAGE_SIZE);
+                dffs_build_xsr2_data_spare(slot + ONENAND_PAGE_SIZE, (uint8_t)((p - 1U) * 4U));
             }
-            if (page_err) {
+            if (flasher_ofls_write_pages_raw(s, phys, 0, 61U, raw_lbn) != 0) {
                 info[target_rel].is_good = false;
                 target_rel = -1;
                 continue;
@@ -3697,35 +3970,40 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path) {
         }
 
         uint32_t total_pages = (uint32_t)((payload_len + ONENAND_PAGE_SIZE - 1) / ONENAND_PAGE_SIZE);
-        uint8_t page_buf[ONENAND_PAGE_SIZE];
+        uint8_t block_buf[ONENAND_BLOCK_SIZE];
 
         struct timespec start_time;
         clock_gettime(CLOCK_MONOTONIC, &start_time);
 
-        for (uint32_t pages_done = 0; pages_done < total_pages; pages_done++) {
+        for (uint32_t pages_done = 0; pages_done < total_pages; ) {
             uint32_t blk = cur_block + (pages_done / ONENAND_PAGES_PER_BLOCK);
-            uint32_t p = pages_done % ONENAND_PAGES_PER_BLOCK;
+            uint32_t remaining = total_pages - pages_done;
+            uint32_t count = (remaining > ONENAND_PAGES_PER_BLOCK) ? ONENAND_PAGES_PER_BLOCK : remaining;
 
-            size_t offset = (size_t)pages_done * ONENAND_PAGE_SIZE;
-            memset(page_buf, 0xFF, sizeof(page_buf));
+            for (uint32_t pi = 0; pi < count; pi++) {
+                uint8_t *dst = block_buf + (size_t)pi * ONENAND_PAGE_SIZE;
+                size_t offset = (size_t)(pages_done + pi) * ONENAND_PAGE_SIZE;
+                memset(dst, 0xFF, ONENAND_PAGE_SIZE);
 
-            size_t copy_sz = payload_len - offset;
-            if (copy_sz > ONENAND_PAGE_SIZE) copy_sz = ONENAND_PAGE_SIZE;
-            memcpy(page_buf, payload + offset, copy_sz);
+                size_t copy_sz = payload_len - offset;
+                if (copy_sz > ONENAND_PAGE_SIZE) copy_sz = ONENAND_PAGE_SIZE;
+                memcpy(dst, payload + offset, copy_sz);
+            }
 
-            if (flasher_ofls_write_page(s, blk, p, page_buf, sizeof(page_buf)) != 0) {
-                fprintf(stderr, "\n[-] Write failed at Chunk %zu, Block %u, Page %u\n", i + 1, blk, p);
+            if (flasher_ofls_write_pages(s, blk, 0, count, block_buf) != 0) {
+                fprintf(stderr, "\n[-] Write failed at Chunk %zu, Block %u (%u pages)\n", i + 1, blk, count);
                 fls_close(fls);
                 return -1;
             }
+            pages_done += count;
 
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
             double elapsed = (now.tv_sec - start_time.tv_sec) + (now.tv_nsec - start_time.tv_nsec) / 1e9;
-            double speed_kb = (elapsed > 0.05) ? (((size_t)(pages_done + 1) * 2) / elapsed) : 0.0;
-            int pct = (int)(((pages_done + 1) * 100ULL) / total_pages);
-            printf("\r[*] Chunk %zu/%zu Progress: %3d%% (%u / %u pages, Block %u Page %u, %.1f KB/s)   ",
-                   i + 1, n_chunks, pct, pages_done + 1, total_pages, blk, p, speed_kb);
+            double speed_kb = (elapsed > 0.05) ? (((size_t)pages_done * 2) / elapsed) : 0.0;
+            int pct = (int)((pages_done * 100ULL) / total_pages);
+            printf("\r[*] Chunk %zu/%zu Progress: %3d%% (%u / %u pages, Block %u, %.1f KB/s)   ",
+                   i + 1, n_chunks, pct, pages_done, total_pages, blk, speed_kb);
             fflush(stdout);
         }
         printf("\n[+] Chunk %zu flashed successfully!\n", i + 1);

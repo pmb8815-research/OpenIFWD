@@ -45,6 +45,7 @@ typedef struct {
     uint8_t chip_id;
     uint32_t target_platform;
     uint16_t openifwd_seq;
+    uint32_t ofls_proto_version;
     openifwd_hw_info_t hw_info;
 } flasher_session_t;
 
@@ -190,6 +191,10 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path);
 #define OFLS_CMD_TEST_ECC            0x07U
 #define OFLS_CMD_PAGE_READ_RAW       0x08U
 #define OFLS_CMD_PAGE_WRITE_RAW      0x09U
+#define OFLS_CMD_PAGES_WRITE         0x0AU
+#define OFLS_CMD_PAGES_WRITE_RAW     0x0BU
+#define OFLS_CMD_PAGES_READ          0x0CU
+#define OFLS_CMD_PAGES_READ_RAW      0x0DU
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;    /* 'OFLS' (0x534C464F) */
@@ -213,6 +218,10 @@ int flasher_ofls_write_page(flasher_session_t *s, uint32_t block, uint32_t page,
 int flasher_ofls_read_page(flasher_session_t *s, uint32_t block, uint32_t page, uint8_t *out_data, size_t len);
 int flasher_ofls_read_page_raw(flasher_session_t *s, uint32_t block, uint32_t page, uint8_t *out_data, uint8_t *out_spare);
 int flasher_ofls_read_page_raw_ex(flasher_session_t *s, uint32_t block, uint32_t page, uint8_t *out_data, uint8_t *out_spare, uint32_t *out_status, bool *out_spare_unverified);
+int flasher_ofls_write_pages(flasher_session_t *s, uint32_t block, uint32_t start_page, uint32_t page_count, const uint8_t *data);
+int flasher_ofls_write_pages_raw(flasher_session_t *s, uint32_t block, uint32_t start_page, uint32_t page_count, const uint8_t *raw_data);
+int flasher_ofls_read_pages(flasher_session_t *s, uint32_t block, uint32_t start_page, uint32_t page_count, uint8_t *out_data, uint8_t *out_page_status);
+int flasher_ofls_read_pages_raw(flasher_session_t *s, uint32_t block, uint32_t start_page, uint32_t page_count, uint8_t *out_raw_data, uint8_t *out_page_status);
 int flasher_dump_nand_raw(flasher_session_t *s, uint32_t start_block, uint32_t block_count, const char *out_path, const char *errlog_path);
 int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *out_spare);
 int flasher_ofls_reset(flasher_session_t *s);

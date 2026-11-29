@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <string.h>
+#include <errno.h>
 
 static void test_protocol_packets(void) {
     printf("[TEST] Testing OpenIFWD wire protocol packet creation and parsing...\n");
@@ -660,6 +661,213 @@ static void test_dffs_idf_application(void) {
     printf("[TEST] DFFS (IDF@) -> FAT16 -> XSR2 pipeline PASSED!\n");
 }
 
+typedef struct {
+    uint8_t  rx_queue[256 * 1024];
+    size_t   rx_head;
+    size_t   rx_tail;
+    size_t   max_read_chunk;
+    uint32_t proto_version;
+    uint32_t last_cmd;
+    uint32_t write_calls;
+    uint8_t  stored_block[64 * ONENAND_RAW_PAGE_SIZE];
+    uint8_t  pending_cmd_valid;
+    ofls_cmd_t pending_cmd;
+} mock_ofls_state_t;
+
+static uint32_t mock_crc32(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int j = 0; j < 8; j++) {
+            crc = (crc & 1U) ? ((crc >> 1) ^ 0xEDB88320U) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+static void mock_queue_bytes(mock_ofls_state_t *st, const void *data, size_t len) {
+    assert(st->rx_tail + len <= sizeof(st->rx_queue));
+    memcpy(st->rx_queue + st->rx_tail, data, len);
+    st->rx_tail += len;
+}
+
+static int mock_read(transport_t *t, void *buf, size_t count, int timeout_ms) {
+    (void)timeout_ms;
+    mock_ofls_state_t *st = (mock_ofls_state_t *)t->priv;
+    if (st->rx_head >= st->rx_tail) return 0;
+    size_t avail = st->rx_tail - st->rx_head;
+    size_t n = (count < avail) ? count : avail;
+    if (st->max_read_chunk > 0 && n > st->max_read_chunk) n = st->max_read_chunk;
+    memcpy(buf, st->rx_queue + st->rx_head, n);
+    st->rx_head += n;
+    if (st->rx_head == st->rx_tail) {
+        st->rx_head = 0;
+        st->rx_tail = 0;
+    }
+    return (int)n;
+}
+
+static int mock_write(transport_t *t, const void *buf, size_t count) {
+    mock_ofls_state_t *st = (mock_ofls_state_t *)t->priv;
+    const uint8_t *p = (const uint8_t *)buf;
+    st->write_calls++;
+
+    if (!st->pending_cmd_valid && count == sizeof(ofls_cmd_t)) {
+        ofls_cmd_t cmd;
+        memcpy(&cmd, p, sizeof(cmd));
+        assert(cmd.magic == MAGIC_OFLS_CMD);
+        st->last_cmd = cmd.cmd;
+
+        if (cmd.cmd == OFLS_CMD_PING) {
+            ofls_resp_t r = {MAGIC_OFLS_RESP, 0, st->proto_version, MAGIC_OFLS_PONG};
+            mock_queue_bytes(st, &r, sizeof(r));
+        } else if (cmd.cmd == OFLS_CMD_PAGES_WRITE || cmd.cmd == OFLS_CMD_PAGES_WRITE_RAW ||
+                   cmd.cmd == OFLS_CMD_PAGE_WRITE) {
+            st->pending_cmd = cmd;
+            st->pending_cmd_valid = 1;
+        } else if (cmd.cmd == OFLS_CMD_PAGES_READ || cmd.cmd == OFLS_CMD_PAGES_READ_RAW) {
+            uint32_t start_pg = (cmd.length >> 16) & 0xFFFFU;
+            uint32_t pg_cnt = cmd.length & 0xFFFFU;
+            bool raw = (cmd.cmd == OFLS_CMD_PAGES_READ_RAW);
+            size_t stride = raw ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
+            size_t payload_bytes = (size_t)pg_cnt * stride;
+            uint8_t *tmp = malloc(payload_bytes + ONENAND_PAGES_PER_BLOCK);
+            assert(tmp != NULL);
+            memset(tmp, 0, payload_bytes + ONENAND_PAGES_PER_BLOCK);
+            for (uint32_t i = 0; i < pg_cnt; i++) {
+                memcpy(tmp + (size_t)i * stride,
+                       st->stored_block + (size_t)(start_pg + i) * ONENAND_RAW_PAGE_SIZE,
+                       stride);
+            }
+            if (raw && pg_cnt >= 3) {
+                tmp[payload_bytes + 1] = 5U; /* simulate ECC warning on page 1 */
+                tmp[payload_bytes + 2] = 6U; /* simulate read failure on page 2 */
+                memset(tmp + 2U * stride, 0xFF, stride);
+            }
+            ofls_resp_t r = {
+                MAGIC_OFLS_RESP,
+                (raw && pg_cnt >= 3) ? 6U : 0U,
+                (uint32_t)payload_bytes,
+                mock_crc32(tmp, payload_bytes + ONENAND_PAGES_PER_BLOCK)
+            };
+            mock_queue_bytes(st, &r, sizeof(r));
+            mock_queue_bytes(st, tmp, payload_bytes + ONENAND_PAGES_PER_BLOCK);
+            free(tmp);
+        } else if (cmd.cmd == OFLS_CMD_PAGE_READ) {
+            const uint8_t *pg = st->stored_block + (size_t)cmd.length * ONENAND_RAW_PAGE_SIZE;
+            ofls_resp_t r = {MAGIC_OFLS_RESP, 0, ONENAND_PAGE_SIZE, mock_crc32(pg, ONENAND_PAGE_SIZE)};
+            mock_queue_bytes(st, &r, sizeof(r));
+            mock_queue_bytes(st, pg, ONENAND_PAGE_SIZE);
+        }
+        return (int)count;
+    }
+
+    assert(st->pending_cmd_valid);
+    ofls_cmd_t cmd = st->pending_cmd;
+    st->pending_cmd_valid = 0;
+
+    if (cmd.cmd == OFLS_CMD_PAGE_WRITE) {
+        assert(count == ONENAND_PAGE_SIZE);
+        memcpy(st->stored_block + (size_t)cmd.length * ONENAND_RAW_PAGE_SIZE, p, ONENAND_PAGE_SIZE);
+        ofls_resp_t r = {MAGIC_OFLS_RESP, 0, ONENAND_PAGE_SIZE, mock_crc32(p, ONENAND_PAGE_SIZE)};
+        mock_queue_bytes(st, &r, sizeof(r));
+        return (int)count;
+    }
+
+    bool raw = (cmd.cmd == OFLS_CMD_PAGES_WRITE_RAW);
+    uint32_t start_pg = (cmd.length >> 16) & 0xFFFFU;
+    uint32_t pg_cnt = cmd.length & 0xFFFFU;
+    size_t stride = raw ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
+    size_t payload_bytes = (size_t)pg_cnt * stride;
+    assert(count == payload_bytes + 4U);
+
+    uint32_t host_crc = (uint32_t)p[payload_bytes]
+                      | ((uint32_t)p[payload_bytes + 1] << 8)
+                      | ((uint32_t)p[payload_bytes + 2] << 16)
+                      | ((uint32_t)p[payload_bytes + 3] << 24);
+    uint32_t calc = mock_crc32(p, payload_bytes);
+    assert(host_crc == calc);
+    for (uint32_t i = 0; i < pg_cnt; i++) {
+        memcpy(st->stored_block + (size_t)(start_pg + i) * ONENAND_RAW_PAGE_SIZE,
+               p + (size_t)i * stride, stride);
+    }
+    ofls_resp_t r = {MAGIC_OFLS_RESP, 0, (uint32_t)payload_bytes, calc};
+    mock_queue_bytes(st, &r, sizeof(r));
+    return (int)count;
+}
+
+static void test_ofls_batch_protocol(void) {
+    printf("[TEST] Testing OFLS v2 batched read/write & v1 fallback...\n");
+
+    mock_ofls_state_t *st = calloc(1, sizeof(mock_ofls_state_t));
+    assert(st != NULL);
+    st->max_read_chunk = 4096; /* Force short reads across 135 KB payload */
+    st->proto_version = 2U;
+
+    transport_ops_t ops = {0};
+    ops.read = mock_read;
+    ops.write = mock_write;
+    transport_t trans = {&ops, st};
+
+    flasher_config_t cfg = {0};
+    cfg.is_usb = true;
+    flasher_session_t *s = flasher_create(&trans, &cfg);
+    assert(s != NULL);
+
+    uint8_t *w_raw = malloc(64U * ONENAND_RAW_PAGE_SIZE);
+    uint8_t *r_raw = malloc(64U * ONENAND_RAW_PAGE_SIZE);
+    assert(w_raw && r_raw);
+    for (size_t i = 0; i < 64U * ONENAND_RAW_PAGE_SIZE; i++) {
+        w_raw[i] = (uint8_t)((i * 37U + (i >> 8)) & 0xFFU);
+    }
+
+    assert(flasher_ofls_write_pages_raw(s, 12, 0, 64, w_raw) == 0);
+    assert(s->ofls_proto_version == 2U);
+    assert(st->last_cmd == OFLS_CMD_PAGES_WRITE_RAW);
+
+    uint8_t page_status[64];
+    memset(page_status, 0, sizeof(page_status));
+    assert(flasher_ofls_read_pages_raw(s, 12, 0, 64, r_raw, page_status) == 0);
+    assert(st->last_cmd == OFLS_CMD_PAGES_READ_RAW);
+    assert(page_status[0] == 0U && page_status[1] == 5U && page_status[2] == 6U);
+    assert(memcmp(w_raw, r_raw, 2U * ONENAND_RAW_PAGE_SIZE) == 0);
+    assert(memcmp(w_raw + 3U * ONENAND_RAW_PAGE_SIZE,
+                  r_raw + 3U * ONENAND_RAW_PAGE_SIZE,
+                  61U * ONENAND_RAW_PAGE_SIZE) == 0);
+
+    /* Partial mid-block main write + read verify */
+    uint8_t partial_in[5 * ONENAND_PAGE_SIZE], partial_out[5 * ONENAND_PAGE_SIZE];
+    for (size_t i = 0; i < sizeof(partial_in); i++) partial_in[i] = (uint8_t)(i ^ 0x5AU);
+    assert(flasher_ofls_write_pages(s, 12, 7, 5, partial_in) == 0);
+    assert(flasher_ofls_read_pages(s, 12, 7, 5, partial_out, NULL) == 0);
+    assert(memcmp(partial_in, partial_out, sizeof(partial_in)) == 0);
+
+    /* NVRAM guard must block protected block 978 before hitting USB */
+    uint32_t calls_before = st->write_calls;
+    assert(flasher_ofls_write_pages(s, 978, 0, 4, partial_in) == -EPERM);
+    assert(st->write_calls == calls_before);
+
+    flasher_destroy(s);
+
+    /* Protocol v1 agent fallback must transparently use single-page OFLS commands */
+    st->proto_version = 1U;
+    s = flasher_create(&trans, &cfg);
+    assert(s != NULL);
+    for (size_t i = 0; i < sizeof(partial_in); i++) partial_in[i] = (uint8_t)(i ^ 0xA5U);
+    assert(flasher_ofls_write_pages(s, 15, 2, 5, partial_in) == 0);
+    assert(st->last_cmd == OFLS_CMD_PAGE_WRITE);
+    assert(flasher_ofls_read_pages(s, 15, 2, 5, partial_out, NULL) == 0);
+    assert(st->last_cmd == OFLS_CMD_PAGE_READ);
+    assert(memcmp(partial_in, partial_out, sizeof(partial_in)) == 0);
+
+    flasher_destroy(s);
+    free(w_raw);
+    free(r_raw);
+    free(st);
+    printf("[TEST] OFLS v2 batched read/write & v1 fallback PASSED!\n");
+}
+
 int main(int argc, char **argv) {
     printf("=== Running OpenIFWD Unit Tests ===\n");
     test_protocol_packets();
@@ -682,6 +890,7 @@ int main(int argc, char **argv) {
     test_cds_csc_layout();
     test_bsy_code_layout();
     test_dffs_idf_application();
+    test_ofls_batch_protocol();
 
     printf("=== All Tests Passed Successfully! ===\n");
     return 0;

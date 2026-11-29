@@ -1564,28 +1564,34 @@ int main(int argc, char **argv) {
                 return res;
             }
 
-            uint8_t page_buf[ONENAND_PAGE_SIZE];
-            for (uint32_t p = 0; p < total_pages; p++) {
+            uint8_t block_buf[ONENAND_BLOCK_SIZE];
+            for (uint32_t p = 0; p < total_pages; ) {
                 uint32_t curr_blk = block + (p / ONENAND_PAGES_PER_BLOCK);
-                uint32_t curr_page = p % ONENAND_PAGES_PER_BLOCK;
+                uint32_t start_pg = p % ONENAND_PAGES_PER_BLOCK;
+                uint32_t count = ONENAND_PAGES_PER_BLOCK - start_pg;
+                if (count > total_pages - p) count = total_pages - p;
 
-                memset(page_buf, 0xFF, sizeof(page_buf));
-                size_t n = fread(page_buf, 1, sizeof(page_buf), f);
-                if (n == 0 && ferror(f)) {
-                    fprintf(stderr, "\n[-] File read error at page %u\n", p);
-                    res = -1;
-                    break;
+                memset(block_buf, 0xFF, (size_t)count * ONENAND_PAGE_SIZE);
+                for (uint32_t i = 0; i < count; i++) {
+                    size_t n = fread(block_buf + (size_t)i * ONENAND_PAGE_SIZE, 1, ONENAND_PAGE_SIZE, f);
+                    if (n == 0 && ferror(f)) {
+                        fprintf(stderr, "\n[-] File read error at page %u\n", p + i);
+                        res = -1;
+                        break;
+                    }
                 }
+                if (res != 0) break;
 
-                res = flasher_ofls_write_page(session, curr_blk, curr_page, page_buf, sizeof(page_buf));
+                res = flasher_ofls_write_pages(session, curr_blk, start_pg, count, block_buf);
                 if (res != 0) {
-                    fprintf(stderr, "\n[-] Failed to write Block %u, Page %u (status %d)\n", curr_blk, curr_page, res);
+                    fprintf(stderr, "\n[-] Failed to write Block %u (%u pages, status %d)\n", curr_blk, count, res);
                     break;
                 }
 
-                int pct = (int)(((p + 1) * 100ULL) / total_pages);
-                printf("\r[*] Progress: %3d%% (%u / %u pages written, Block %u Page %u)   ",
-                       pct, p + 1, total_pages, curr_blk, curr_page);
+                p += count;
+                int pct = (int)((p * 100ULL) / total_pages);
+                printf("\r[*] Progress: %3d%% (%u / %u pages written, Block %u)   ",
+                       pct, p, total_pages, curr_blk);
                 fflush(stdout);
             }
             if (res == 0) {
@@ -1595,36 +1601,46 @@ int main(int argc, char **argv) {
                 if (verify) {
                     printf("[*] Verifying written pages against input file...\n");
                     rewind(f);
-                    uint8_t file_buf[ONENAND_PAGE_SIZE];
-                    uint8_t read_buf[ONENAND_PAGE_SIZE];
+                    uint8_t file_buf[ONENAND_BLOCK_SIZE];
+                    uint8_t read_buf[ONENAND_BLOCK_SIZE];
                     bool verify_ok = true;
 
-                    for (uint32_t p = 0; p < total_pages; p++) {
+                    for (uint32_t p = 0; p < total_pages; ) {
                         uint32_t curr_blk = block + (p / ONENAND_PAGES_PER_BLOCK);
-                        uint32_t curr_page = p % ONENAND_PAGES_PER_BLOCK;
+                        uint32_t start_pg = p % ONENAND_PAGES_PER_BLOCK;
+                        uint32_t count = ONENAND_PAGES_PER_BLOCK - start_pg;
+                        if (count > total_pages - p) count = total_pages - p;
 
-                        memset(file_buf, 0xFF, sizeof(file_buf));
-                        size_t n = fread(file_buf, 1, sizeof(file_buf), f);
+                        memset(file_buf, 0xFF, (size_t)count * ONENAND_PAGE_SIZE);
+                        size_t n = fread(file_buf, 1, (size_t)count * ONENAND_PAGE_SIZE, f);
                         (void)n;
 
-                        int vr = flasher_ofls_read_page(session, curr_blk, curr_page, read_buf, sizeof(read_buf));
+                        int vr = flasher_ofls_read_pages(session, curr_blk, start_pg, count, read_buf, NULL);
                         if (vr != 0 && vr != 5) {
-                            fprintf(stderr, "\n[-] Read error during verification at Block %u Page %u (status %d)\n",
-                                    curr_blk, curr_page, vr);
+                            fprintf(stderr, "\n[-] Read error during verification at Block %u (status %d)\n",
+                                    curr_blk, vr);
                             verify_ok = false;
                             res = -1;
                             break;
                         }
 
-                        if (memcmp(file_buf, read_buf, ONENAND_PAGE_SIZE) != 0) {
-                            fprintf(stderr, "\n[-] VERIFICATION MISMATCH at Block %u, Page %u!\n", curr_blk, curr_page);
+                        if (memcmp(file_buf, read_buf, (size_t)count * ONENAND_PAGE_SIZE) != 0) {
+                            for (uint32_t i = 0; i < count; i++) {
+                                if (memcmp(file_buf + (size_t)i * ONENAND_PAGE_SIZE,
+                                           read_buf + (size_t)i * ONENAND_PAGE_SIZE, ONENAND_PAGE_SIZE) != 0) {
+                                    fprintf(stderr, "\n[-] VERIFICATION MISMATCH at Block %u, Page %u!\n",
+                                            curr_blk, start_pg + i);
+                                    break;
+                                }
+                            }
                             verify_ok = false;
                             res = -2;
                             break;
                         }
 
-                        int pct = (int)(((p + 1) * 100ULL) / total_pages);
-                        printf("\r[*] Verified: %3d%% (%u / %u pages matched)   ", pct, p + 1, total_pages);
+                        p += count;
+                        int pct = (int)((p * 100ULL) / total_pages);
+                        printf("\r[*] Verified: %3d%% (%u / %u pages matched)   ", pct, p, total_pages);
                         fflush(stdout);
                     }
 
