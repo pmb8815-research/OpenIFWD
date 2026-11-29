@@ -145,7 +145,6 @@ int flasher_upload_psi(flasher_session_t *s, const fls_file_t *psi_fls);
 /* OpenIFWD Binary Protocol API */
 int flasher_open_ping(flasher_session_t *s);
 int flasher_open_get_hw_info(flasher_session_t *s, openifwd_hw_info_t *out_info);
-int flasher_open_erase_block(flasher_session_t *s, uint32_t block);
 int flasher_open_write_page(flasher_session_t *s, uint32_t block, uint16_t page, const uint8_t *data, const uint8_t *spare);
 int flasher_open_read_page(flasher_session_t *s, uint32_t block, uint16_t page, uint8_t *out_data, uint8_t *out_spare);
 int flasher_open_mem_write(flasher_session_t *s, uint32_t addr, const uint8_t *data, size_t len);

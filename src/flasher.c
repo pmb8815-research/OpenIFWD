@@ -774,20 +774,6 @@ int flasher_open_get_hw_info(flasher_session_t *s, openifwd_hw_info_t *out_info)
     return res;
 }
 
-int flasher_open_erase_block(flasher_session_t *s, uint32_t block) {
-    if (ONENAND_IS_PROTECTED_BLOCK(block)) {
-        if (!s || !s->config.force_dangerous_erase) {
-            fprintf(stderr, "[-] ERROR: Block %u is in protected calibration/metadata area (978..1023)!\n", block);
-            fprintf(stderr, "[-] Operation aborted to prevent permanent loss of RF calibration/NVRAM data.\n");
-            return -EPERM;
-        }
-    }
-    uint8_t payload[4];
-    memcpy(payload, &block, sizeof(block));
-    return openifwd_send_recv(s, OPENIFWD_CMD_ERASE_BLOCK, payload, sizeof(payload),
-                              OPENIFWD_RSP_OK, NULL, NULL, 5000);
-}
-
 int flasher_open_write_page(flasher_session_t *s, uint32_t block, uint16_t page, const uint8_t *data, const uint8_t *spare) {
     if (!data) return -1;
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
@@ -1904,8 +1890,11 @@ static int ofls_send_cmd(flasher_session_t *s, uint32_t cmd_id, uint32_t addr, u
     return 0;
 }
 
+static flasher_session_t *g_active_ofls_session = NULL;
+
 int flasher_start_open_flasher(flasher_session_t *s) {
     if (!s || !s->transport) return -1;
+    if (g_active_ofls_session == s) return 0;
 
     /* 1. Quick probe: check if Open Flasher is already running on the device */
     ofls_cmd_t probe_cmd = {MAGIC_OFLS_CMD, OFLS_CMD_PING, 0, 0};
@@ -1914,6 +1903,7 @@ int flasher_start_open_flasher(flasher_session_t *s) {
         int pr = transport_read(s->transport, &probe_resp, sizeof(probe_resp), 200);
         if (pr == (int)sizeof(probe_resp) && probe_resp.magic == MAGIC_OFLS_RESP && probe_resp.status == 0) {
             printf("[+] Open Flasher agent is already active and responding on EP 0x83!\n");
+            g_active_ofls_session = s;
             return 0;
         }
     }
@@ -2063,6 +2053,7 @@ int flasher_start_open_flasher(flasher_session_t *s) {
     int bn = transport_read(s->transport, &beacon, sizeof(beacon), 5000);
     if (bn == (int)sizeof(beacon) && beacon.magic == MAGIC_OFLS_RESP && beacon.crc32 == MAGIC_OFLS_PONG) {
         printf("[+] Connected to Open Flasher Agent! Protocol version: %u\n", beacon.bytes_done);
+        g_active_ofls_session = s;
         return 0;
     }
 
@@ -2468,6 +2459,7 @@ int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *ou
 int flasher_ofls_reset(flasher_session_t *s) {
     /* OFLS_CMD_RESET only makes the RAM agent detach USB and stop; it does NOT
      * reboot the phone. Do not claim otherwise. */
+    g_active_ofls_session = NULL;
     ofls_resp_t resp;
     if (ofls_send_cmd(s, OFLS_CMD_RESET, 0, 0, &resp, 1000) == 0) {
         printf("[*] RAM agent stopped. Power-cycle the phone to boot it.\n");
