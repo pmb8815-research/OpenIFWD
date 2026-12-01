@@ -884,6 +884,31 @@ int flasher_connect_agent(flasher_session_t *s) {
     return 0;
 }
 
+/* Returns 0 for Stock PSI (0x00 0xAA), 1 for 1-stage Open PSI (RESP/PONG), -1 on error. */
+static int flasher_wait_psi_token(flasher_session_t *s) {
+    printf("[*] Waiting for PSI readiness token on EP 0x83...\n");
+    uint8_t psi_tok[16] = {0};
+    int tn = transport_read(s->transport, psi_tok, sizeof(psi_tok), 3000);
+    if (tn == 16) {
+        ofls_resp_t beacon;
+        memcpy(&beacon, psi_tok, sizeof(beacon));
+        if (beacon.magic == MAGIC_OFLS_RESP && beacon.crc32 == MAGIC_OFLS_PONG) {
+            s->ofls_proto_version = beacon.bytes_done;
+            printf("[+] All-in-one Open PSI active! (OFLS v%u + RDMP ready, skipping Stage-2)\n",
+                   s->ofls_proto_version);
+            g_active_ofls_session = s;
+            return 1;
+        }
+    }
+    if (tn == 2 && psi_tok[0] == 0x00 && psi_tok[1] == 0xAA) {
+        printf("[+] Stock PSI ready! Received token (0x00 0xAA) - SDRAM & USB active.\n");
+        return 0;
+    }
+    fprintf(stderr, "[-] Failed waiting for PSI readiness token (got %d bytes: 0x%02X 0x%02X)\n",
+            tn, psi_tok[0], psi_tok[1]);
+    return -1;
+}
+
 int flasher_start_ram_dumper(flasher_session_t *s) {
     if (!s || !s->transport) return -1;
 
@@ -960,17 +985,10 @@ int flasher_start_ram_dumper(flasher_session_t *s) {
         allocated_psi = NULL;
     }
 
-    /* 3. Wait for Stock PSI Readiness Token (0x00 0xAA) on EP 0x83 */
-    printf("[*] Waiting for Stock PSI readiness token on EP 0x83...\n");
-    uint8_t psi_tok[4] = {0};
-    int tn = transport_read(s->transport, psi_tok, 2, 3000);
-    if (tn == 2 && psi_tok[0] == 0x00 && psi_tok[1] == 0xAA) {
-        printf("[+] Stock PSI ready! Received token (0x00 0xAA) - SDRAM & USB active.\n");
-    } else {
-        fprintf(stderr, "[-] Failed waiting for PSI readiness token (got %d bytes: 0x%02X 0x%02X)\n",
-                tn, psi_tok[0], psi_tok[1]);
-        return -1;
-    }
+    /* 3. Wait for PSI Readiness Token (0x00 0xAA) or 1-stage Open PSI Beacon (RESP/PONG) on EP 0x83 */
+    int psi_mode = flasher_wait_psi_token(s);
+    if (psi_mode < 0) return -1;
+    if (psi_mode == 1) return 0;
 
     /* 4. Send RAM Dumper (Stage 2) Size (4 bytes uint32_le) on EP 0x02 */
     uint32_t dumper_size = (uint32_t)ram_dumper_size;
@@ -2051,17 +2069,10 @@ int flasher_start_open_flasher(flasher_session_t *s) {
         allocated_psi = NULL;
     }
 
-    /* 4. Wait for Stock PSI Readiness Token (0x00 0xAA) on EP 0x83 */
-    printf("[*] Waiting for Stock PSI readiness token on EP 0x83...\n");
-    uint8_t psi_tok[4] = {0};
-    int tn = transport_read(s->transport, psi_tok, 2, 3000);
-    if (tn == 2 && psi_tok[0] == 0x00 && psi_tok[1] == 0xAA) {
-        printf("[+] Stock PSI ready! Received token (0x00 0xAA) - SDRAM & USB active.\n");
-    } else {
-        fprintf(stderr, "[-] Failed waiting for PSI readiness token (got %d bytes: 0x%02X 0x%02X)\n",
-                tn, psi_tok[0], psi_tok[1]);
-        return -1;
-    }
+    /* 4. Wait for PSI Readiness Token (0x00 0xAA) or 1-stage Open PSI Beacon (RESP/PONG) on EP 0x83 */
+    int psi_mode = flasher_wait_psi_token(s);
+    if (psi_mode < 0) return -1;
+    if (psi_mode == 1) return 0;
 
     /* 5. Send Open Flasher (Stage 2) Size (4 bytes uint32_le) on EP 0x02 */
     uint32_t flasher_size = (uint32_t)open_flasher_size;
