@@ -5,6 +5,7 @@
 #include "dffs.h"
 #include "romdumper_embedded.h"
 #include "ram_dumper_embedded.h"
+#include "open_psi_embedded.h"
 #include "sha256.h"
 
 #include <stdio.h>
@@ -59,6 +60,12 @@ static int check_psi_integrity(flasher_session_t *s, const uint8_t *psi_data, si
     if (!psi_data || psi_size == 0) {
         if (allocated_psi) free(allocated_psi);
         return -1;
+    }
+
+    if (psi_size == open_psi_ram_size &&
+        memcmp(psi_data, open_psi_ram_binary, open_psi_ram_size) == 0) {
+        printf("[+] Using built-in Open PSI RAM (%zu bytes, 1-stage OFLS v2 + RDMP)\n", psi_size);
+        return 0;
     }
 
     if (s && s->config.skip_psi_sha256) {
@@ -454,48 +461,6 @@ static uint8_t *load_custom_psi(const char *psi_path, size_t *out_size, uint8_t 
     return NULL;
 }
 
-static char *find_psi_in_dir(const char *reference_path) {
-    if (!reference_path) return NULL;
-
-    char dir_buf[1024];
-    strncpy(dir_buf, reference_path, sizeof(dir_buf) - 1);
-    dir_buf[sizeof(dir_buf) - 1] = '\0';
-
-    char *slash = strrchr(dir_buf, '/');
-    if (slash) {
-        *slash = '\0';
-    } else {
-        strcpy(dir_buf, ".");
-    }
-
-    DIR *d = opendir(dir_buf);
-    if (!d) return NULL;
-
-    struct dirent *ent;
-    char found_path[1024] = {0};
-
-    while ((ent = readdir(d)) != NULL) {
-        char lower_name[256];
-        size_t len = strlen(ent->d_name);
-        if (len >= sizeof(lower_name)) continue;
-        for (size_t i = 0; i <= len; i++) {
-            lower_name[i] = (char)tolower((unsigned char)ent->d_name[i]);
-        }
-
-        if (strstr(lower_name, "psi") &&
-            (strstr(lower_name, ".fls") || strstr(lower_name, ".bin"))) {
-            snprintf(found_path, sizeof(found_path), "%s/%s", dir_buf, ent->d_name);
-            break;
-        }
-    }
-    closedir(d);
-
-    if (found_path[0]) {
-        return strdup(found_path);
-    }
-    return NULL;
-}
-
 static uint8_t *resolve_and_load_psi(flasher_session_t *s, size_t *out_size, uint8_t *out_chk) {
     if (!s || !out_size || !out_chk) return NULL;
 
@@ -505,48 +470,16 @@ static uint8_t *resolve_and_load_psi(flasher_session_t *s, size_t *out_size, uin
         return load_custom_psi(s->config.psi_path, out_size, out_chk);
     }
 
-    /* 2. Try auto-detecting in the directory of specified firmware file */
-    const char *ref_paths[] = {
-        s->config.fls_path,
-        s->config.bsy_path,
-        s->config.code_path,
-        s->config.cds_path,
-        s->config.dffs_path,
-        s->config.csc_path,
-        NULL
-    };
-
-    char *detected = NULL;
-    for (int i = 0; ref_paths[i] != NULL; i++) {
-        if (ref_paths[i] && ref_paths[i][0]) {
-            detected = find_psi_in_dir(ref_paths[i]);
-            if (detected) break;
-        }
+    /* 2. Default: built-in open-source Open PSI RAM (1-stage OFLS v2 + RDMP) */
+    uint8_t *buf = (uint8_t *)malloc(open_psi_ram_size);
+    if (!buf) {
+        fprintf(stderr, "[-] Out of memory allocating built-in Open PSI RAM\n");
+        return NULL;
     }
-
-    /* Also check current working directory '.' */
-    if (!detected) {
-        detected = find_psi_in_dir(".");
-    }
-
-    if (detected) {
-        printf("[*] Auto-detected vendor PSI container in firmware directory: %s\n", detected);
-        uint8_t *data = load_custom_psi(detected, out_size, out_chk);
-        free(detected);
-        if (data) return data;
-    }
-
-    /* 3. Not found: Explain clean-room requirement to user */
-    fprintf(stderr, "\n[-] ====================================================================\n");
-    fprintf(stderr, "[-] ERROR: PSI Stage 1 bootloader not specified!\n");
-    fprintf(stderr, "[-] To comply with clean-room open-source licensing and copyright laws,\n");
-    fprintf(stderr, "[-] openIFWD does not redistribute proprietary Samsung/Infineon binary blobs.\n");
-    fprintf(stderr, "[-] Please specify the vendor PSI container from your official firmware:\n");
-    fprintf(stderr, "[-]     --psi <path/to/S5222XXMJ1_psi.fls>  (or raw psi_ram.bin)\n");
-    fprintf(stderr, "[-] openIFWD will dynamically unpack the PSI, verify SHA-256 integrity,\n");
-    fprintf(stderr, "[-] and substitute EBL with the open-source open_flasher agent.\n");
-    fprintf(stderr, "[-] ====================================================================\n\n");
-    return NULL;
+    memcpy(buf, open_psi_ram_binary, open_psi_ram_size);
+    *out_size = open_psi_ram_size;
+    *out_chk = open_psi_ram_checksum;
+    return buf;
 }
 
 int flasher_upload_psi(flasher_session_t *s, const fls_file_t *psi_fls) {
@@ -1871,36 +1804,16 @@ int flasher_dump_nvram(flasher_session_t *s, const char *out_path) {
 int flasher_boot_ram(flasher_session_t *s, uint32_t ram_addr, const uint8_t *data, size_t size) {
     if (!s || !data || size == 0) return -1;
 
-    /* 1. Sync handshake with Boot ROM */
-    if (flasher_sync(s, 40) != 0) return -1;
+    if (flasher_start_open_flasher(s) != 0) return -1;
 
-    /* 2. Upload Open PSI into SRAM */
-    if (flasher_upload_psi(s, NULL) != 0) return -1;
-
-    /* 3. Connect to Open PSI agent */
-    if (flasher_connect_agent(s) != 0) return -1;
-
-    printf("[*] OpenIFWD RAM Boot: streaming %zu bytes to 0x%08X...\n", size, (unsigned int)ram_addr);
-    const size_t chunk_size = 2048;
-    size_t sent = 0;
-
-    while (sent < size) {
-        size_t chunk = size - sent;
-        if (chunk > chunk_size) chunk = chunk_size;
-
-        if (flasher_open_mem_write(s, ram_addr + (uint32_t)sent, data + sent, chunk) != 0) {
-            fprintf(stderr, "\n[-] Memory write failed at offset %zu\n", sent);
-            return -1;
-        }
-
-        sent += chunk;
-        int pct = (int)((sent * 100) / size);
-        printf("\r[*] Uploading to RAM: %3d%% (%zu / %zu bytes)", pct, sent, size);
-        fflush(stdout);
+    printf("[*] OpenIFWD RAM Boot: uploading %zu bytes to 0x%08X...\n", size, (unsigned int)ram_addr);
+    if (flasher_ofls_ram_write(s, ram_addr, data, size) != 0) {
+        fprintf(stderr, "[-] RAM upload failed\n");
+        return -1;
     }
-    printf("\n[+] Payload successfully loaded into SDRAM!\n");
-    printf("[*] Executing code at 0x%08X in Supervisor mode...\n", (unsigned int)ram_addr);
-    return flasher_open_exec_ram(s, ram_addr);
+    printf("[+] Payload verified in SDRAM (CRC32 OK)!\n");
+    printf("[*] Jumping to 0x%08X in Supervisor mode...\n", (unsigned int)ram_addr);
+    return flasher_ofls_ram_exec(s, ram_addr);
 }
 
 
@@ -1931,6 +1844,10 @@ static uint32_t ofls_crc32(const void *data, size_t len) {
     return ~crc;
 }
 
+uint32_t flasher_crc32(const void *data, size_t len) {
+    return ofls_crc32(data, len);
+}
+
 static int ofls_read_exact(transport_t *t, void *buf, size_t len, int timeout_ms) {
     if (!t || !buf) return -1;
     uint8_t *dst = (uint8_t *)buf;
@@ -1943,6 +1860,57 @@ static int ofls_read_exact(transport_t *t, void *buf, size_t len, int timeout_ms
         got += (size_t)n;
     }
     return (int)got;
+}
+
+int flasher_ofls_ram_write(flasher_session_t *s, uint32_t sdram_addr, const uint8_t *data, size_t len) {
+    if (!s || !s->transport || !data || len == 0 || len > (16U * 1024U * 1024U)) return -1;
+    if (flasher_start_open_flasher(s) != 0) return -1;
+
+    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_RAM_WRITE, sdram_addr, (uint32_t)len};
+    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
+        fprintf(stderr, "[-] Failed to send OFLS RAM_WRITE command\n");
+        return -1;
+    }
+
+    if (transport_write(s->transport, data, len) != (int)len) {
+        fprintf(stderr, "[-] Failed to stream %zu bytes to SDRAM 0x%08X\n", len, (unsigned int)sdram_addr);
+        return -1;
+    }
+
+    ofls_resp_t resp;
+    if (ofls_read_exact(s->transport, &resp, sizeof(resp), 10000) != (int)sizeof(resp) ||
+        resp.magic != MAGIC_OFLS_RESP) {
+        fprintf(stderr, "[-] Timeout/invalid response from OFLS RAM_WRITE\n");
+        return -1;
+    }
+
+    uint32_t expected_crc = ofls_crc32(data, len);
+    if (resp.status != 0 || resp.bytes_done != (uint32_t)len || resp.crc32 != expected_crc) {
+        fprintf(stderr, "[-] OFLS RAM_WRITE verify failed (status=%u, bytes=%u/%zu, crc=0x%08X vs 0x%08X)\n",
+                resp.status, resp.bytes_done, len, resp.crc32, expected_crc);
+        return -1;
+    }
+    return 0;
+}
+
+int flasher_ofls_ram_exec(flasher_session_t *s, uint32_t entry_addr) {
+    if (!s || !s->transport) return -1;
+    if (flasher_start_open_flasher(s) != 0) return -1;
+
+    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_RAM_EXEC, entry_addr, 0};
+    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
+        fprintf(stderr, "[-] Failed to send OFLS RAM_EXEC command\n");
+        return -1;
+    }
+
+    ofls_resp_t resp;
+    if (ofls_read_exact(s->transport, &resp, sizeof(resp), 3000) != (int)sizeof(resp) ||
+        resp.magic != MAGIC_OFLS_RESP || resp.status != 0) {
+        fprintf(stderr, "[-] OFLS RAM_EXEC rejected or timed out\n");
+        return -1;
+    }
+    g_active_ofls_session = NULL;
+    return 0;
 }
 
 static int ofls_send_cmd(flasher_session_t *s, uint32_t cmd_id, uint32_t addr, uint32_t length, ofls_resp_t *out_resp, int timeout_ms) {
@@ -3040,60 +3008,41 @@ int flasher_flash_binary_to_partition(flasher_session_t *s, const char *bin_path
     return 0;
 }
 
-int flasher_flash_psi(flasher_session_t *s, const char *psi_path) {
-    if (!s || !psi_path || access(psi_path, R_OK) != 0) {
-        fprintf(stderr, "[-] Cannot access PSI container: %s (%s)\n", psi_path ? psi_path : "<null>", strerror(errno));
+int flasher_flash_psi_buf(flasher_session_t *s, const uint8_t *payload, size_t payload_len, const char *label) {
+    if (!s || !payload || payload_len == 0) return -1;
+
+    if (payload_len < 512 || memcmp(&payload[4], "liHU", 4) != 0) {
+        fprintf(stderr, "[-] Error: Invalid BSR header in %s (missing 'liHU' at +0x04)\n",
+                label ? label : "PSI");
         return -1;
     }
-
-    printf("\n================================================================================\n");
-    printf("[*] Flashing Primary Stage Initializer (PSI / BSR) -> Block 0: %s\n", psi_path);
-    printf("================================================================================\n");
-
-    const uint8_t *payload = NULL;
-    size_t payload_len = 0;
-    uint8_t *raw_buf = NULL;
-    fls_file_t *fls = fls_open(psi_path);
-
-    if (fls) {
-        const fls_chunk_info_t *c = fls_find_chunk(fls, FLS_TAG_IMAGE_DATA);
-        if (c) {
-            payload = fls_get_image_data(fls, c, &payload_len);
-        }
+    uint32_t hdr_xor = 0;
+    for (int i = 0; i < 127; i++) {
+        uint32_t w = 0;
+        memcpy(&w, &payload[i * 4], 4);
+        hdr_xor ^= w;
     }
-
-    /* Fallback: if not an FLS container or no Tag 12, try reading raw binary file */
-    if (!payload || payload_len == 0) {
-        FILE *f = fopen(psi_path, "rb");
-        if (f) {
-            fseek(f, 0, SEEK_END);
-            long sz = ftell(f);
-            rewind(f);
-            if (sz > 0 && sz <= (long)ONENAND_BLOCK_SIZE) {
-                raw_buf = (uint8_t *)malloc((size_t)sz);
-                if (raw_buf && fread(raw_buf, 1, (size_t)sz, f) == (size_t)sz) {
-                    payload = raw_buf;
-                    payload_len = (size_t)sz;
-                }
-            }
-            fclose(f);
-        }
-    }
-
-    if (!payload || payload_len == 0) {
-        fprintf(stderr, "[-] Error: Failed to extract psi_flash payload from %s (no Tag 12 IMAGE_DATA found)\n", psi_path);
-        if (fls) fls_close(fls);
-        if (raw_buf) free(raw_buf);
+    uint32_t hdr_csum = 0;
+    memcpy(&hdr_csum, &payload[0x1FC], 4);
+    if (hdr_xor != hdr_csum) {
+        fprintf(stderr, "[-] Error: Invalid BSR XOR-32 checksum in %s (got 0x%08X, expected 0x%08X)\n",
+                label ? label : "PSI", hdr_csum, hdr_xor);
         return -1;
     }
 
     if (payload_len > ONENAND_BLOCK_SIZE) {
         fprintf(stderr, "[-] Error: PSI payload size (%zu bytes) exceeds Block 0 capacity (%u bytes)\n",
                 payload_len, ONENAND_BLOCK_SIZE);
-        if (fls) fls_close(fls);
-        if (raw_buf) free(raw_buf);
         return -1;
     }
+
+    printf("\n================================================================================\n");
+    printf("[*] Flashing Primary Stage Initializer (PSI / BSR) -> Block 0: %s (%zu bytes)\n",
+           label ? label : "buffer", payload_len);
+    printf("================================================================================\n");
+
+    fls_file_t *fls = NULL;
+    uint8_t *raw_buf = NULL;
 
     /* Check if payload is already in physical flash format (0x200..0x7FF are all 0xFF) */
     bool is_already_padded = false;
@@ -3252,6 +3201,60 @@ int flasher_flash_psi(flasher_session_t *s, const char *psi_path) {
     }
 
     return 0;
+}
+
+int flasher_flash_psi(flasher_session_t *s, const char *psi_path) {
+    if (!s) return -1;
+
+    if (!psi_path || !psi_path[0] || strcmp(psi_path, "builtin") == 0) {
+        return flasher_flash_psi_buf(s, open_psi_packed_binary, open_psi_packed_size,
+                                     "builtin open_psi_packed.bin");
+    }
+
+    if (access(psi_path, R_OK) != 0) {
+        fprintf(stderr, "[-] Cannot access PSI container: %s (%s)\n", psi_path, strerror(errno));
+        return -1;
+    }
+
+    const uint8_t *payload = NULL;
+    size_t payload_len = 0;
+    uint8_t *raw_buf = NULL;
+    fls_file_t *fls = fls_open(psi_path);
+
+    if (fls) {
+        const fls_chunk_info_t *c = fls_find_chunk(fls, FLS_TAG_IMAGE_DATA);
+        if (c) {
+            payload = fls_get_image_data(fls, c, &payload_len);
+        }
+    }
+
+    if (!payload || payload_len == 0) {
+        FILE *f = fopen(psi_path, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            rewind(f);
+            if (sz > 0 && sz <= (long)ONENAND_BLOCK_SIZE) {
+                raw_buf = (uint8_t *)malloc((size_t)sz);
+                if (raw_buf && fread(raw_buf, 1, (size_t)sz, f) == (size_t)sz) {
+                    payload = raw_buf;
+                    payload_len = (size_t)sz;
+                }
+            }
+            fclose(f);
+        }
+    }
+
+    int rc = -1;
+    if (!payload || payload_len == 0) {
+        fprintf(stderr, "[-] Error: Failed to extract psi_flash payload from %s\n", psi_path);
+    } else {
+        rc = flasher_flash_psi_buf(s, payload, payload_len, psi_path);
+    }
+
+    if (fls) fls_close(fls);
+    if (raw_buf) free(raw_buf);
+    return rc;
 }
 
 int flasher_flash_slb(flasher_session_t *s, const char *slb_path) {

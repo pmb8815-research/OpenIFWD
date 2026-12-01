@@ -106,7 +106,12 @@ static void print_usage(const char *prog) {
     printf("                                    Scan multiple addresses in one RAM Dumper session\n");
     printf("  scan-pages  -p <port> --psi <file> -o <csv> [--start <hex>] [--end <hex>] [--page-size <hex>]\n");
     printf("                                    Map mapped 4K/page MMIO pages into CSV\n");
-    printf("  ram-boot   -p <port> --bin <file> [--addr 0x60000000] Load & execute binary directly in SDRAM\n");
+    printf("  ram-boot   [-p <port>] -i <file> [--addr 0x60000000] [--entry <hex>]\n");
+    printf("                                    Load & execute .bin/.oimg/.zst/.tar.zst in SDRAM (default usb)\n");
+    printf("  flash-psi  [-p <port>] [-i <file>] Flash Open PSI (builtin or file) to OneNAND Block 0\n");
+    printf("  flash-pkg  [-p <port>] -i <archive.tar.zst> Flash .tar.zst firmware package (manifest.ini)\n");
+    printf("  pack-oimg  -i <in.bin> -o <out.oimg> --addr <hex> [--entry <hex>] [--name <str>]\n");
+    printf("                                    Wrap raw binary with 64-byte OIMG header\n");
     printf("  flash    -p <port> [options]      Flash Samsung Star 3 (GT-S5222) firmware\n");
     printf("  flasher-boot -p <port>            Bootstrap & start Open Flasher agent in SDRAM\n");
     printf("  flasher-ping -p <port>            Ping Open Flasher agent\n");
@@ -266,10 +271,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (strcmp(cmd, "ram-boot") == 0) {
-        const char *port = NULL;
+    if (strcmp(cmd, "ram-boot") == 0 || strcmp(cmd, "boot-ram") == 0) {
+        const char *port = "usb";
         const char *bin_path = NULL;
-        uint32_t ram_addr = 0x60000000;
+        uint32_t ram_addr = 0x60000000U;
+        uint32_t entry_addr = 0U;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
         cfg.baudrate = 115200;
@@ -277,9 +283,13 @@ int main(int argc, char **argv) {
         static struct option long_options[] = {
             {"port",    required_argument, 0, 'p'},
             {"baud",    required_argument, 0, 'b'},
-            {"bin",     required_argument, 0, 1001},
+            {"bin",     required_argument, 0, 'i'},
+            {"in",      required_argument, 0, 'i'},
+            {"input",   required_argument, 0, 'i'},
             {"addr",    required_argument, 0, 1002},
+            {"entry",   required_argument, 0, 1004},
             {"psi",     required_argument, 0, 1003},
+            {"skip-psi-sha256", no_argument, 0, 1020},
             {"verbose", no_argument,       0, 'v'},
             {"help",    no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -287,59 +297,164 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:b:i:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
                 case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1001: bin_path = optarg; break;
+                case 'i': bin_path = optarg; break;
                 case 1002: ram_addr = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 1004: entry_addr = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 1003: cfg.psi_path = optarg; break;
+                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
             }
         }
-
-        if (!port || !bin_path) {
-            fprintf(stderr, "[-] Error: -p <port> and --bin <file.bin> are required for ram-boot\n");
+        if (!bin_path && optind < argc) bin_path = argv[optind];
+        if (!bin_path) {
+            fprintf(stderr, "[-] Error: -i/--bin <file> is required for ram-boot\n");
             return 1;
         }
-
-        FILE *bf = fopen(bin_path, "rb");
-        if (!bf) {
-            fprintf(stderr, "[-] Error: Failed to open binary: %s (%s)\n", bin_path, strerror(errno));
-            return 1;
-        }
-        fseek(bf, 0, SEEK_END);
-        long bsz = ftell(bf);
-        rewind(bf);
-        if (bsz <= 0) {
-            fprintf(stderr, "[-] Error: Empty binary payload\n");
-            fclose(bf);
-            return 1;
-        }
-
-        uint8_t *bdata = (uint8_t *)malloc((size_t)bsz);
-        if (!bdata || fread(bdata, 1, (size_t)bsz, bf) != (size_t)bsz) {
-            fprintf(stderr, "[-] Error: Failed to read binary payload\n");
-            fclose(bf);
-            if (bdata) free(bdata);
-            return 1;
-        }
-        fclose(bf);
 
         transport_t *trans = NULL;
         flasher_session_t *s = init_session(port, &cfg, &trans);
-        if (!s) {
-            free(bdata);
+        if (!s) return 1;
+
+        int res = flasher_boot_image(s, bin_path, ram_addr, entry_addr);
+        flasher_destroy(s);
+        transport_destroy(trans);
+        return (res == 0) ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "flash-psi") == 0) {
+        const char *port = "usb";
+        const char *in_path = NULL;
+        flasher_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.baudrate = 115200;
+
+        static struct option long_options[] = {
+            {"port",    required_argument, 0, 'p'},
+            {"in",      required_argument, 0, 'i'},
+            {"input",   required_argument, 0, 'i'},
+            {"psi",     required_argument, 0, 1003},
+            {"skip-psi-sha256", no_argument, 0, 1020},
+            {"verbose", no_argument,       0, 'v'},
+            {"help",    no_argument,       0, 'h'},
+            {0, 0, 0, 0}
+        };
+
+        optind = 2;
+        int opt, opt_idx = 0;
+        while ((opt = getopt_long(argc, argv, "p:i:vh", long_options, &opt_idx)) != -1) {
+            switch (opt) {
+                case 'p': port = optarg; break;
+                case 'i': in_path = optarg; break;
+                case 1003: cfg.psi_path = optarg; break;
+                case 1020: cfg.skip_psi_sha256 = true; break;
+                case 'v': cfg.verbose = true; break;
+                case 'h': print_usage(argv[0]); return 0;
+                default: return 1;
+            }
+        }
+        if (!in_path && optind < argc) in_path = argv[optind];
+
+        transport_t *trans = NULL;
+        flasher_session_t *s = init_session(port, &cfg, &trans);
+        if (!s) return 1;
+
+        int res = flasher_flash_psi(s, in_path);
+        flasher_destroy(s);
+        transport_destroy(trans);
+        return (res == 0) ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "flash-pkg") == 0) {
+        const char *port = "usb";
+        const char *pkg_path = NULL;
+        flasher_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.baudrate = 115200;
+
+        static struct option long_options[] = {
+            {"port",    required_argument, 0, 'p'},
+            {"in",      required_argument, 0, 'i'},
+            {"input",   required_argument, 0, 'i'},
+            {"psi",     required_argument, 0, 1003},
+            {"skip-psi-sha256", no_argument, 0, 1020},
+            {"verbose", no_argument,       0, 'v'},
+            {"help",    no_argument,       0, 'h'},
+            {0, 0, 0, 0}
+        };
+
+        optind = 2;
+        int opt, opt_idx = 0;
+        while ((opt = getopt_long(argc, argv, "p:i:vh", long_options, &opt_idx)) != -1) {
+            switch (opt) {
+                case 'p': port = optarg; break;
+                case 'i': pkg_path = optarg; break;
+                case 1003: cfg.psi_path = optarg; break;
+                case 1020: cfg.skip_psi_sha256 = true; break;
+                case 'v': cfg.verbose = true; break;
+                case 'h': print_usage(argv[0]); return 0;
+                default: return 1;
+            }
+        }
+        if (!pkg_path && optind < argc) pkg_path = argv[optind];
+        if (!pkg_path) {
+            fprintf(stderr, "[-] Error: -i <archive.tar.zst> is required for flash-pkg\n");
             return 1;
         }
 
-        int res = flasher_boot_ram(s, ram_addr, bdata, (size_t)bsz);
-        free(bdata);
+        transport_t *trans = NULL;
+        flasher_session_t *s = init_session(port, &cfg, &trans);
+        if (!s) return 1;
+
+        int res = flasher_flash_pkg(s, pkg_path);
         flasher_destroy(s);
         transport_destroy(trans);
-        return res;
+        return (res == 0) ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "pack-oimg") == 0) {
+        const char *in_path = NULL;
+        const char *out_path = NULL;
+        const char *name = "catfish-os";
+        uint32_t load_addr = 0x60008000U;
+        uint32_t entry_addr = 0U;
+
+        static struct option long_options[] = {
+            {"in",    required_argument, 0, 'i'},
+            {"input", required_argument, 0, 'i'},
+            {"out",   required_argument, 0, 'o'},
+            {"output",required_argument, 0, 'o'},
+            {"addr",  required_argument, 0, 1002},
+            {"entry", required_argument, 0, 1004},
+            {"name",  required_argument, 0, 'n'},
+            {"help",  no_argument,       0, 'h'},
+            {0, 0, 0, 0}
+        };
+
+        optind = 2;
+        int opt, opt_idx = 0;
+        while ((opt = getopt_long(argc, argv, "i:o:n:h", long_options, &opt_idx)) != -1) {
+            switch (opt) {
+                case 'i': in_path = optarg; break;
+                case 'o': out_path = optarg; break;
+                case 'n': name = optarg; break;
+                case 1002: load_addr = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 1004: entry_addr = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 'h': print_usage(argv[0]); return 0;
+                default: return 1;
+            }
+        }
+        if (!in_path || !out_path) {
+            fprintf(stderr, "[-] Error: -i <in.bin> and -o <out.oimg> are required\n");
+            return 1;
+        }
+        if (entry_addr == 0U) entry_addr = load_addr;
+        return (flasher_pack_oimg(in_path, out_path, load_addr, entry_addr, name) == 0) ? 0 : 1;
     }
 
     if (strcmp(cmd, "flash") == 0) {

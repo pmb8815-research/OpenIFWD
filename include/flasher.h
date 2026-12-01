@@ -174,8 +174,15 @@ int flasher_flash(flasher_session_t *s);
 int flasher_verify_psi_sha256(const uint8_t *psi_data, size_t psi_len);
 int flasher_flash_binary_to_partition(flasher_session_t *s, const char *bin_path, uint32_t start_block, uint32_t max_blocks, const char *label);
 int flasher_flash_psi(flasher_session_t *s, const char *psi_path);
+int flasher_flash_psi_buf(flasher_session_t *s, const uint8_t *payload, size_t payload_len, const char *label);
 int flasher_flash_slb(flasher_session_t *s, const char *slb_path);
 int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path);
+int flasher_boot_image(flasher_session_t *s, const char *path, uint32_t load_addr, uint32_t entry_addr);
+int flasher_flash_pkg(flasher_session_t *s, const char *pkg_path);
+int flasher_pack_oimg(const char *in_path, const char *out_path, uint32_t load_addr, uint32_t entry_addr, const char *name);
+uint32_t flasher_crc32(const void *data, size_t len);
+int flasher_ofls_ram_write(flasher_session_t *s, uint32_t sdram_addr, const uint8_t *data, size_t len);
+int flasher_ofls_ram_exec(flasher_session_t *s, uint32_t entry_addr);
 
 /* Open Flasher (OFLS / RESP) Protocol API */
 #define MAGIC_OFLS_CMD               0x534C464FU /* 'OFLS' */
@@ -195,6 +202,8 @@ int flasher_flash_fls_container(flasher_session_t *s, const char *fls_path);
 #define OFLS_CMD_PAGES_WRITE_RAW     0x0BU
 #define OFLS_CMD_PAGES_READ          0x0CU
 #define OFLS_CMD_PAGES_READ_RAW      0x0DU
+#define OFLS_CMD_RAM_WRITE           0x0EU
+#define OFLS_CMD_RAM_EXEC            0x0FU
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;    /* 'OFLS' (0x534C464F) */
